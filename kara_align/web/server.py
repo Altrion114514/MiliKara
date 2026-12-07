@@ -13,7 +13,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from .. import __version__
@@ -127,6 +127,7 @@ class SegmentBody(BaseModel):
     units: Optional[list[str]] = None
     confirm: bool = True
     ruby: Optional[Literal["auto", "show", "hide"]] = None  # this word's ruby; None: unchanged
+    apply_same: bool = False  # also apply to every other segment with the same surface
 
 
 class HiddenBody(BaseModel):
@@ -143,6 +144,22 @@ class SeparateBody(BaseModel):
     device: Literal["auto", "cpu"] = "auto"
 
 
+class SeparationRangeItem(BaseModel):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=1)
+    source: Literal["original", "vocals", "instrumental"]
+    preset: str
+
+
+class SeparationRangesBody(BaseModel):
+    items: list[SeparationRangeItem] = Field(min_length=1, max_length=20)
+    device: Literal["auto", "cpu"] = "auto"
+
+
+class SeparationRangesApplyBody(BaseModel):
+    preview_id: str
+
+
 class MarkBody(BaseModel):
     line_id: str
     marked_ms: int
@@ -156,6 +173,8 @@ class AlignBody(BaseModel):
     line_ids: Optional[list[str]] = None
     audio_role: Optional[str] = None
     config: Optional[dict] = None
+    line_bounds: dict[str, tuple[int, int]] = {}
+    force_line_ids: list[str] = []
 
 
 class UnitBody(BaseModel):
@@ -171,6 +190,10 @@ class RetimeBody(BaseModel):
 
 class RetimeUnitsBody(RetimeBody):
     unit_ids: list[str]  # the units moved together (a selection on the waveform; may span lines)
+
+
+class AlignSequenceBody(BaseModel):
+    start_ms: int
 
 
 class LockBody(BaseModel):
@@ -195,6 +218,7 @@ class AdoptBody(BaseModel):
     from_result_id: Optional[str] = None
     candidate_id: Optional[str] = None
     line_ids: list[str] = []
+    override_locked: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +299,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     # detailed-mode jobs that change the project (readings, stems, results); burns, exports and the
     # offset suggestion only read it
-    CHANGING_JOBS = ("align", "separate", "ai")
+    CHANGING_JOBS = ("align", "separate", "separation-range-preview", "separation-range-apply", "ai")
 
     def no_jobs(pid: str, doing: str) -> None:
         """A task must not continue (retry / confirm) while the detailed mode changes the same project:
@@ -283,7 +307,8 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         not hold it up."""
         busy = [j for j in jm.list(pid) if j.status in ("queued", "running") and j.kind in CHANGING_JOBS]
         if busy:
-            kind = {"align": "对齐", "separate": "人声分离", "burn": "字幕烧录", "ai": "AI 注音",
+            kind = {"align": "对齐", "separate": "人声分离", "separation-range-preview": "局部二次分离",
+                    "separation-range-apply": "应用局部分离结果", "burn": "字幕烧录", "ai": "AI 注音",
                     "calibrate": "自动匹配偏移"}.get(busy[0].kind, busy[0].kind)
             raise HTTPException(409, f"详细模式正在对这个项目进行{kind}；请等它完成后再{doing}")
 
@@ -781,7 +806,8 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}")
     def segment_reading(pid: str, line_id: str, segment_id: str, body: SegmentBody):
         h = handle(pid)
-        guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby)
+        guard(S.set_segment_reading, h, line_id, segment_id, body.reading, body.units, body.confirm, body.ruby,
+              body.apply_same)
         return view(h)
 
     @app.put("/api/projects/{pid}/lines/{line_id}/segments/{segment_id}/hidden")
@@ -917,6 +943,42 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                                     device=body.device)
 
         return jm.submit("separate", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/separation-ranges/preview")
+    def separation_ranges_preview(pid: str, body: SeparationRangesBody):
+        h = handle(pid)
+        not_busy(pid)
+        items = [item.model_dump() for item in body.items]
+        guard(S.validate_separation_ranges, h, items, body.device)
+
+        def run(job: Job):
+            return S.preview_separation_ranges(
+                h, items, cancel=job.cancel_token, progress=progress_setter(job), device=body.device)
+
+        return jm.submit("separation-range-preview", run, project_id=pid).to_dict()
+
+    @app.get("/api/projects/{pid}/separation-ranges/{preview_id}/{entry_index}/{role}")
+    def separation_range_preview(pid: str, preview_id: str, entry_index: int,
+                                 role: Literal["vocals", "instrumental"]):
+        h = handle(pid)
+        try:
+            path = S.separation_range_preview_file(h, preview_id, entry_index, role)
+        except S.ServiceError as e:
+            raise HTTPException(404, str(e)) from e
+        media_type = "audio/flac" if path.suffix.lower() == ".flac" else "audio/wav"
+        return FileResponse(path, media_type=media_type)
+
+    @app.post("/api/projects/{pid}/separation-ranges/apply")
+    def separation_ranges_apply(pid: str, body: SeparationRangesApplyBody):
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_separation_range_preview, h, body.preview_id)
+
+        def run(job: Job):
+            return S.apply_separation_ranges(
+                h, body.preview_id, cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("separation-range-apply", run, project_id=pid).to_dict()
 
     @app.post("/api/projects/{pid}/mix/preview-gain")
     def mix_gain(pid: str, body: dict):
@@ -1134,8 +1196,11 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         try:
             png = S.karaoke_preview(handle(pid), (body or {}).get("t_ms", 0), (body or {}).get("style"),
-                                    background=(body or {}).get("background", "auto"))
+                                    background=(body or {}).get("background", "auto"),
+                                    trim_background_start=(body or {}).get("trim_background_start", False))
         except RenderError as e:
+            raise HTTPException(400, str(e)) from e
+        except S.ServiceError as e:
             raise HTTPException(400, str(e)) from e
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
@@ -1155,10 +1220,26 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         pct = body.get("vocal_keep_pct")
         if pct is not None and (not isinstance(pct, (int, float)) or not 0 <= pct <= 100):
             raise HTTPException(400, "vocal_keep_pct 必须是 0–100 之间的数字")
+        splice = body.get("splice", False)
+        if not isinstance(splice, bool):
+            raise HTTPException(400, "splice 必须是布尔值")
+        pitch_overlay = body.get("pitch_overlay", False)
+        if not isinstance(pitch_overlay, bool):
+            raise HTTPException(400, "pitch_overlay 必须是布尔值")
+        trim_background_start = body.get("trim_background_start", False)
+        if not isinstance(trim_background_start, bool):
+            raise HTTPException(400, "trim_background_start 必须是布尔值")
+        splice_ranges = body.get("splice_ranges")
+        if splice_ranges is not None:
+            if not isinstance(splice_ranges, list) or not all(
+                    isinstance(r, (list, tuple)) and len(r) == 2 for r in splice_ranges):
+                raise HTTPException(400, "splice_ranges 必须是 [[开始, 结束], …]（秒数或 m:ss）")
 
         def run(job: Job):
             out = S.karaoke_burn_versions(h, versions, background=body.get("background", "auto"),
                                           quality=body.get("quality", "standard"), vocal_keep_pct=pct,
+                                          splice=splice, splice_ranges=splice_ranges, pitch_overlay=pitch_overlay,
+                                          trim_background_start=trim_background_start,
                                           cancel=job.cancel_token, progress=progress_setter(job))
             videos = [{**v, "url": download_url(pid, v["filename"])} for v in out["videos"]]
             # (the first one also as before: filename / url)
@@ -1166,6 +1247,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                     "warnings": out["warnings"]}
 
         return jm.submit("burn", run, project_id=pid).to_dict()
+
+    @app.get("/api/projects/{pid}/karaoke/splice-gaps")
+    def karaoke_splice_gaps(pid: str):
+        """The auto-detected vocal-free stretches (for the burn's manual splice editor)."""
+        try:
+            return {"gaps": S.karaoke_splice_gaps(handle(pid))}
+        except ServiceError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/projects/{pid}/video/export")
     def video_export(pid: str, body: dict):
@@ -1190,7 +1279,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         from ..pipeline import export_url
 
-        d = handle(pid).dir / "exports"
+        d = S.exports_dir(handle(pid))
         files = [f for f in d.iterdir() if f.is_file() and not f.name.startswith(".")] if d.is_dir() else []
         files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
         return [{"filename": f.name, "url": export_url(pid, f.name), "size": f.stat().st_size,
@@ -1200,7 +1289,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def exported_file(pid: str, filename: str):
         h = handle(pid)
         name = Path(filename).name
-        path = h.dir / "exports" / name
+        path = S.exports_dir(h) / name
         if name in ("", ".", "..") or name != filename or not path.is_file():
             raise HTTPException(404, "文件不存在")
         return FileResponse(path, filename=path.name)
@@ -1263,6 +1352,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         def run(job: Job):
             r = S.run_align(h, line_ids=body.line_ids, audio_role=body.audio_role, config=body.config,
+                            line_bounds=body.line_bounds, force_line_ids=body.force_line_ids,
                             cancel=job.cancel_token, progress=progress_setter(job))
             return {"result_id": r.id}
 
@@ -1346,6 +1436,23 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             h.save()
             return {"units": [u.model_dump(mode="json") for u in units]}
 
+    @app.post("/api/projects/{pid}/results/{rid}/lines/{lid}/align-sequence")
+    def align_line_sequence(pid: str, rid: str, lid: str, body: AlignSequenceBody):
+        h = handle(pid)
+        result_or_404(h, rid)
+        try:
+            units = S.align_line_sequence(h, rid, lid, body.start_ms)
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
+        result = S.get_result(h, rid)
+        line = next(lt for lt in result.lines if lt.line_id == lid)
+        issues = [i for i in result.issues if i.line_id == lid]
+        return {
+            "units": [u.model_dump(mode="json") for u in units],
+            "line": line.model_dump(mode="json"),
+            "issues": [i.model_dump(mode="json") for i in issues],
+        }
+
     @app.post("/api/projects/{pid}/results/{rid}/units/retime")
     def retime_units(pid: str, rid: str, body: RetimeUnitsBody):
         """Shift (start only) or stretch (start and end) several units together; they become locked manual edits."""
@@ -1369,7 +1476,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         result_or_404(h, rid)
         r = S.adopt_lines(h, rid, body.line_ids, from_result_id=body.from_result_id,
-                          candidate_id=body.candidate_id)
+                          candidate_id=body.candidate_id, override_locked=body.override_locked)
         return r.model_dump(mode="json")
 
     # ------------------------------------------------------------------ export

@@ -29,6 +29,7 @@ import numpy as np
 
 from ..procs import NEW_GROUP, kill_tree
 from .io import file_sha256, load_audio, write_stem, write_wav
+from .resample import to_stereo
 from .sync import check_stem_sync
 
 
@@ -45,6 +46,8 @@ class SeparationPreset:
     license_note: str = "Weights come from the audio-separator model registry; check upstream licence before redistribution."
     # samples of known leading padding introduced by the model at 44.1 kHz (0 = none known)
     leading_padding_samples: int = 0
+    # RoFormer overlap-add window from the bundled model config; shorter inputs fail in audio-separator 0.30.2.
+    minimum_input_samples: int = 0
 
 
 # Speeds measured on Apple Silicon (MPS) with audio-separator 0.30.2, per
@@ -52,7 +55,13 @@ class SeparationPreset:
 PRESETS: list[SeparationPreset] = [
     SeparationPreset(
         "melband-roformer", "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", "MelBand RoFormer",
-        "推荐：人声分离干净，速度与质量平衡（Apple 芯片 GPU 约 1 分钟处理 1 分钟音频）。"),
+        "推荐：人声分离干净，速度与质量平衡（Apple 芯片 GPU 约 1 分钟处理 1 分钟音频）。",
+        minimum_input_samples=352800),
+    SeparationPreset(
+        "karaoke-roformer", "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", "MelBand RoFormer",
+        "卡拉OK 模型（Aufr33-Viperx）：只剥主唱，和声留在伴奏里；二胡、萨克斯等器乐也更不容易"
+        "被误当人声去掉。想保留和声或器乐被误分离时改用这个。",
+        minimum_input_samples=352800),
     SeparationPreset(
         "bs-roformer", "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "BS-RoFormer",
         "质量最高但最慢（约为 MelBand 的 1.5–2 倍耗时）；建议使用 GPU / MPS。"),
@@ -248,11 +257,15 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     orig, sr = load_audio(original_path)
+    separator_input = to_stereo(orig)
+    padding_samples = max(0, p.minimum_input_samples - separator_input.shape[1])
+    if padding_samples:
+        separator_input = np.pad(separator_input, ((0, 0), (0, padding_samples)), mode="constant")
     # the separator always reads a WAV decoded by our own loader: the same
     # decoder (and time origin) as alignment, and no dependency on the
     # separator's handling of the source container
     decoded = out_dir / "input.wav"
-    write_wav(decoded, orig, sr, subtype="FLOAT")
+    write_wav(decoded, separator_input, sr, subtype="FLOAT")
     if device not in ("auto", "cpu"):
         raise SeparationError(f"不支持的分离设备：{device}（可选 auto / cpu）")
     args = {"input": str(decoded), "out_dir": str(raw_dir), "model_filename": p.model_filename,
@@ -336,7 +349,17 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
     report: dict = {
         "preset": p.name, "model_filename": p.model_filename, "architecture": p.architecture,
         "license_note": p.license_note, "audio_separator_version": version,
-        "config": {"sample_rate": sr, "output_format": "WAV", "normalization": 0.9, "device": device},
+        "config": {
+            "sample_rate": sr, "output_format": "WAV", "normalization": 0.9, "device": device,
+            "input_channels": int(orig.shape[0]), "separator_channels": int(separator_input.shape[0]),
+            "minimum_window_padding_samples": int(padding_samples),
+            "channel_conversion": (
+                "unchanged" if orig.shape[0] == 2 else
+                "mono duplicated to stereo" if orig.shape[0] == 1 else
+                "12-channel AV3A speaker downmix" if orig.shape[0] == 12 else
+                f"{orig.shape[0]}-channel averaged to mono, then duplicated to stereo"
+            ),
+        },
         "original_sha256": file_sha256(original_path), "original_num_samples": int(orig.shape[1]),
         "extra_outputs": [o.name for o in others],
     }
@@ -349,6 +372,8 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
         if xsr != sr:
             raise SeparationError(f"{role} stem sample rate {xsr} != original {sr}; refusing to resample silently")
         pad = int(round(p.leading_padding_samples * sr / 44100))
+        if padding_samples:
+            x = x[:, :orig.shape[1] + pad]
         fixed, action = fix_stem_length(x, orig.shape[1], leading_padding=pad, max_mismatch=int(sr * 1.0))
         # 24-bit FLAC keeps stems ~3x smaller than float WAV (float WAV if > full scale)
         dest = write_stem(out_dir / role, fixed, sr)

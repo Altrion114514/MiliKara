@@ -102,6 +102,20 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
   <sub>任务列表：上面的任务在等你确认第一句的位置，下面的已经完成，可以下载视频</sub>
 </p>
 
+## 改动摘要（nagi-beta-wip 分支）
+
+本分支相对于 main 的工作进展（尚未发布的改动，详见各文件与 `docs/`）：
+
+- **无人声段拼接（消音保留器乐）**：烧录伴唱 / 降低人声视频时，前奏、间奏、尾奏等超过 8 秒没有人声的段落直接保留原曲，人声段才用消音伴奏——分离模型连同人声一起削掉的二胡、萨克斯等器乐得以保留（`kara_align/audio/splice.py`）。可按歌词自动检测，也可手动指定时间段（CLI `--splice` / `--splice-range`，API `splice` / `splice_ranges`），手动编辑器以自动检测结果为初始值。
+- **视频音高曲线**：烧录视频可选叠加音高曲线和实时估算音名（如 E6）；轻量单音 F0 跟踪（YIN 差分函数，`audio/pitch.py` + `karaoke/pitch.py`），优先分析当前人声分轨，没有时回退原曲并提示可能误判。只影响视频烧录，不改预览或 ASS 导出。
+- **AV3A / Audio Vivid 支持**：识别 MP4 中的 AVS3-P3（`av3a`）音频，可通过 `KARA_ALIGN_AV3A_DECODER` 配置外部解码器（MOLAN-AV3A 或"输入 .av3a 包、输出 .wav"的程序）；12 声道输出按扬声器顺序下混为立体声，其他未知多声道先平均再复制（`audio/io.py`、`audio/resample.py` 的 `to_stereo`）。
+- **区间二次分离**：分离页可按时间段对原曲 / 人声 / 伴奏做局部二次分离，试听每段结果后一键应用更新两条分轨（API `separation-ranges/preview|apply`）；RoFormer 模型输入补齐最短窗口，并新增保留和声的卡拉OK模型预设（karaoke-roformer）。
+- **按行重对齐与一键对齐**：局部重跑可用用户选定的行首 / 行尾硬范围单独解码整行（`line_bounds` / `force_line_ids`），不携带该行的旧人工时间，采用时可选择替换本行全部人工锁定（`override_locked`，历史仍保留）；人工检查新增"一键对齐"：锚定行首、保留各单元时长与停顿、消除重叠，可一次撤销（`align_line_sequence`）。
+- **相同词一并改读音**：修改某个词的读音时可把同 surface、同语言的其它片段一并更新（`apply_same`）；规则分词会把汉字词后面的全假名括号（宿敵(ライバル)）直接折成该词的读音（`fold_bracket_readings`）。
+- **AI 注音语言提示**：设置里新增"语言・方言提示"（`ai.lang_hint`），写进注音提示词并优先于内置规则（如琉球语うちなーぐち）；提示词同时明确方言 / 非标准读法原样采用、不标 uncertain。
+- **LRC 导入更稳健**：NetEase 式 JSON 署名行的归一化移到 `lrc.normalize_platform_lrc`，粘贴 / 上传的 LRC 同样处理；带时间的空行 / 占位行（含平台数据错误的 `undefined` / `null`）折叠为前一行演唱的结束标记，导出校准 LRC 时还原；LRC 模式下无时间的行丢弃并计数；开头与歌名相同的行识别为标题。
+- **其他**：自定义导出目录（设置 `export_dir`，导出页与 CLI 共用 `exports_dir`）；背景视频可跳过开头 0.5 秒（预览与烧录同步，不改原文件）；前端 `@` 别名改用 `fileURLToPath` 修复 Windows 路径。
+
 ## 文档
 
 - **[使用教程](docs/tutorial.md)**：极简模式、详细模式、设置和常见问题，附截图。
