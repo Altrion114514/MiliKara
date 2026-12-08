@@ -1078,6 +1078,49 @@ def export_video(h: ProjectHandle, settings: dict, cancel: Optional[CancelToken]
             "audio_offset_s": video.audio_offset_s, "video_codec": video.video_codec, "copied_video": True}}}
 
 
+def offvocal_video(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
+                   progress: Optional[Callable[[float, str], None]] = None) -> dict:
+    """只分离人声模式的产物：原视频画面 + 分离出的伴奏，不烧字幕（与 export_video 不同，这里
+    不要求原曲来自该视频——分离可能用的是上传的独立音源）。没有视频时导出伴奏音频（m4a）。"""
+    import subprocess
+    import tempfile
+
+    from .audio.io import ffmpeg_path
+    from .audio.video import mux_audio
+
+    inst = h.project.asset("instrumental")
+    if inst is None:
+        raise ServiceError("请先进行人声分离")
+    if progress:
+        progress(0.1, "读取伴奏")
+    stem = _export_stem(h)
+    video = h.project.video
+    if video is not None:
+        vpath = store.asset_abspath(h.dir, video.path)
+        if vpath is None or not vpath.exists():
+            raise ServiceError("视频文件缺失，请重新上传视频")
+        named = export_path(h, f"{stem}-offvocal", video.container or ".mp4")
+        base = named.with_name(named.name[: -len(video.container or ".mp4")])
+        out = mux_audio(vpath, asset_path(h, inst), base, offset_s=video.audio_offset_s,
+                        container=video.container, cancel=cancel)
+        return {"kind": "video", "filename": out.name}
+    with tempfile.TemporaryDirectory() as td:
+        part = Path(td) / "offvocal.m4a"
+        out = export_path(h, f"{stem}-offvocal", ".m4a")
+        proc = subprocess.run(
+            [ffmpeg_path(), "-y", "-v", "error", "-i", str(asset_path(h, inst)),
+             "-vn", "-c:a", "aac", "-b:a", "192k", str(part)],
+            capture_output=True, text=True)
+        if cancel is not None:
+            cancel.check()
+        if proc.returncode != 0 or not part.exists():
+            raise ServiceError(f"伴奏音频导出失败：{(proc.stderr or '').strip()[:200]}")
+        shutil.move(str(part), out)
+    if progress:
+        progress(1.0, "完成")
+    return {"kind": "audio", "filename": out.name}
+
+
 # ---------------------------------------------------------------------------
 # karaoke subtitles
 # ---------------------------------------------------------------------------

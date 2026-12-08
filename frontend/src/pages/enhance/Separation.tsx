@@ -34,7 +34,8 @@ export function SeparationCard() {
   const applyRangeJob = useJob('separation-range-apply');
   const rangeRunning = [rangeJob, applyRangeJob].some((j) => j?.status === 'queued' || j?.status === 'running');
   const presets = info?.separation_presets ?? [];
-  const [preset, setPreset] = useState(presets[0]?.name ?? 'melband-roformer');
+  const [preset, setPreset] = useState(
+    presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
   const [device, setDevice] = useState<'auto' | 'cpu'>('auto');
   const original = project.audio.find((a) => a.role === 'original');
   const durationMs = original?.duration_ms ?? 0;

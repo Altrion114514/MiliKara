@@ -145,11 +145,11 @@ export function SimpleSettings() {
                         <tbody className="divide-y divide-line text-muted">
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer</td>
-                            <td className="px-3 py-1.5">卡拉OK伴唱：只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
+                            <td className="px-3 py-1.5">默认：卡拉OK伴唱，只消主唱，和声留在伴奏里；有二胡、萨克斯等像人声的器乐时也不容易误伤</td>
                           </tr>
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer</td>
-                            <td className="px-3 py-1.5">要提取全部人声（含和声）时用；分离干净，速度与质量平衡（默认推荐）</td>
+                            <td className="px-3 py-1.5">要提取全部人声（含和声）时用；分离干净，速度与质量平衡</td>
                           </tr>
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">bs-roformer</td>
@@ -162,6 +162,26 @@ export function SimpleSettings() {
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">demucs-htdemucs</td>
                             <td className="px-3 py-1.5">四分轨模型：鼓、贝斯、其他合并为伴奏</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">mdx23c-instvoc</td>
+                            <td className="px-3 py-1.5">高频时间分辨率好：女高音、演歌 / 岛呗式高音区、大颤音的残留明显更少</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">kim-vocal-2</td>
+                            <td className="px-3 py-1.5">高音域人声干净；注意会把和声也一并剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">instvoc-duality-v2</td>
+                            <td className="px-3 py-1.5">训练集偏日系 / anisong，日式高音女声更稳</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">melband-roformer-hi</td>
+                            <td className="px-3 py-1.5">高音增强：先降 3 个半音分离再还原，再用 MDX23C 二次清理残留高音；耗时约为 3 倍，清理会把和声也剥掉</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer-hi</td>
+                            <td className="px-3 py-1.5">保留和声 + 高音增强：降 3 个半音分离再还原，不做二次清理（和声不会被误剥）</td>
                           </tr>
                         </tbody>
                       </table>

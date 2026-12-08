@@ -1,7 +1,7 @@
 // Types mirroring kara_align/models.py and the view payloads in docs/api.md.
 // Times are integer ms on the original audio timeline, intervals [start, end).
 
-export type Mode = 'plain' | 'lrc';
+export type Mode = 'plain' | 'lrc' | 'separate';
 export type Role = 'original' | 'vocals' | 'instrumental';
 export type Source = Role | 'mix';
 
@@ -565,11 +565,14 @@ export interface PipelineTask {
   id: string; created: string; finished: string | null; name: string; mode: Mode; media_filename: string;
   /** a picture / looped video shown behind the subtitles ('' = none) */
   background_filename?: string;
+  /** 只分离人声模式：可选的独立分离音源（'' = 用视频内嵌音轨） */
+  audio_filename?: string;
   lyrics_kind: 'link' | 'text'; lyrics_input: string; status: TaskStatus; project_id: string | null;
   stages: PipelineStage[]; progress: number; message: string; error: string | null; detail: string | null;
   warnings: string[];
-  /** video: the first one (all a task made before several versions); videos: one per sound */
-  outputs: { video?: { filename: string; url: string }; videos?: BurnedVideo[] };
+  /** video: the first one (all a task made before several versions); videos: one per sound;
+   *  audio: 只分离人声模式、输入没有视频时的伴奏音频 */
+  outputs: { video?: { filename: string; url: string; label?: string }; videos?: BurnedVideo[]; audio?: { filename: string; url: string; label?: string } };
   calibration?: CalibrationRequest | null; calibration_confirmed?: boolean;
   /** AI readings by hand: waiting for the web chat's reply (the prompt: GET /api/tasks/{id}/readings/prompt) */
   readings_request?: { roundtrip_id: string; snapshot_id: string; lines: number; chars: number } | null;

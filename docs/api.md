@@ -14,6 +14,7 @@ pydantic models in `kara_align/models.py`, serialized as-is. `AppSettings` / `Ta
 下面是用脚本驱动极简模式的完整流程（服务默认在 `http://127.0.0.1:8765`；脚本请求不需要浏览器的 `Origin` 头，只要发往本机地址）。完整的接口说明在后面的英文参考里。
 
 **1. 添加任务**：`file` 是视频或音频；`lyrics` 是网易云 / QQ 音乐的歌曲链接或 LRC / 纯文本歌词；`background`（可选）是背景图片或循环播放的背景视频；`style`（可选）是这首歌的字幕选项（JSON，不给则用上次的选择）。
+`mode` 除 `plain` / `lrc` 外还可以是 `separate`（只分离人声）：不需要歌词和字幕样式，只做 导入 → 人声分离 → 合成伴奏视频（原视频画面 + 伴奏，无字幕；输入只有音频时导出伴奏音频）。可选 `audio` 上传一个独立音源（如无损音频）代替视频内嵌音轨做分离，时长内容需与视频一致。
 
 ```bash
 curl -F file=@song.mp3 -F background=@cover.jpg \
@@ -193,7 +194,7 @@ and the last `PatchReport`.
 | POST | `/api/projects/{pid}/audio` | multipart `file`, form `role: original\|vocals\|instrumental` | `ProjectView` (+ stems get `sync_report`). The file may be a **video**: its first audio track is extracted losslessly (FLAC) and used; a video uploaded as the original is kept as `project.video` (with `audio_offset_s`) for re-muxing. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/playback.wav` | – | decoded PCM WAV (same decoder as alignment → identical time origin). Supports Range. |
 | GET | `/api/projects/{pid}/audio/{asset_id}/peaks?per_second=200` | – | `{sample_rate, duration_ms, per_second, mins: [float], maxs: [float]}` (mono, first peak at 0 ms) |
-| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`), else 400. Stopped after duration × 5 + 10 min |
+| POST | `/api/projects/{pid}/separate` | `{preset, device?: "auto"\|"cpu"}` | `Job` (on success adds vocals + instrumental assets). `preset` must be one of `/api/info.separation_presets` (`melband-roformer`, `karaoke-roformer`, `bs-roformer`, `mdx-fast`, `demucs-htdemucs`; 高音针对性: `mdx23c-instvoc`, `kim-vocal-2`, `instvoc-duality-v2`; 高音增强（降调分离 / 二次清理）: `melband-roformer-hi`, `karaoke-roformer-hi`), else 400. Stopped after duration × 5 + 10 min |
 | POST | `/api/projects/{pid}/separation-ranges/preview` | `{items: [{start_ms, end_ms, source: "original"\|"vocals"\|"instrumental", preset}], device?: "auto"\|"cpu"}` | `Job` (`separation-range-preview`); requires current vocals + instrumental stems. Up to 20 ranges; each is separately re-separated with 1.2 s context and cropped back to the requested timeline for audition. |
 | GET | `/api/projects/{pid}/separation-ranges/{preview_id}/{index}/{role}` | – | One audition stem (`role`: `vocals` or `instrumental`) from a successful preview. Preview files expire after 24 hours. |
 | POST | `/api/projects/{pid}/separation-ranges/apply` | `{preview_id}` | `Job` (`separation-range-apply`); applies rows in order and updates both stem assets. Later rows replace earlier rows in overlapping ranges. A preview is rejected if its original or current stems have changed. |

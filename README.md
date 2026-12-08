@@ -116,6 +116,12 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **LRC 导入更稳健**：NetEase 式 JSON 署名行的归一化移到 `lrc.normalize_platform_lrc`，粘贴 / 上传的 LRC 同样处理；带时间的空行 / 占位行（含平台数据错误的 `undefined` / `null`）折叠为前一行演唱的结束标记，导出校准 LRC 时还原；LRC 模式下无时间的行丢弃并计数；开头与歌名相同的行识别为标题。
 - **其他**：自定义导出目录（设置 `export_dir`，导出页与 CLI 共用 `exports_dir`）；背景视频可跳过开头 0.5 秒（预览与烧录同步，不改原文件）；前端 `@` 别名改用 `fileURLToPath` 修复 Windows 路径。
 
+**第二批改动（高音人声与只分离人声模式）：**
+
+- **高音人声分离**：女高音、演歌 / 岛呗式高音区、大颤音超出多数模型的训练分布，会漏进伴奏。新增针对性预设：MDX23C（`mdx23c-instvoc`，短 FFT 窗口高频时间分辨率好）、Kim Vocal 2、`instvoc-duality-v2`（偏日系 / anisong）；以及两个"高音增强"预设 `melband-roformer-hi` / `karaoke-roformer-hi`：先把输入降 3 个半音再分离（高音落入模型熟悉的音域、颤音变慢更易跟踪），分轨用精确的整数倍逆变换还原（时间轴不动）；melband 版再用 MDX23C 对伴奏做二次清理，抠出的残留人声加回人声轨。
+- **分离默认预设改为 karaoke-roformer**：只剥主唱、和声留在伴奏里；要提取全部人声（含和声）时选 `melband-roformer`。
+- **只分离人声模式**（极简模式第三种模式 `separate`）：只需要视频、不需要歌词和字幕，流程为 导入 → 人声分离 → 合成伴奏视频（原视频画面 + 伴奏，无字幕；输入只有音频时导出伴奏 m4a）。可上传独立音源（如无损音频）代替视频内嵌音轨做分离。API `POST /api/tasks` 接受 `mode=separate` 和可选的 `audio` 文件；产物由 `service.offvocal_video` 合成。
+
 ## 文档
 
 - **[使用教程](docs/tutorial.md)**：极简模式、详细模式、设置和常见问题，附截图。

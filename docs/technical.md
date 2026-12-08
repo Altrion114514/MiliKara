@@ -44,7 +44,9 @@ milikara lines work/song --readings           # 查看规则注音（! = 不确�
 milikara readings work/song                   # 重新生成规则注音（--no-overwrite-rule 保留现有规则读音；人工/AI/已确认读音都不覆盖）
 milikara ai-prompt work/song --out prompt.txt # 粘贴到网页聊天
 milikara ai-apply work/song reply.txt         # 校验并应用注音补丁（--dry-run 仅预览）
-milikara separate work/song --preset bs-roformer   # 可选；预设 melband-roformer（默认）/ bs-roformer / mdx-fast / demucs-htdemucs
+milikara separate work/song --preset bs-roformer   # 可选；预设 melband-roformer（默认）/ karaoke-roformer / bs-roformer / mdx-fast / demucs-htdemucs
+   # 高音人声：mdx23c-instvoc / kim-vocal-2 / instvoc-duality-v2
+   # 高音增强（降调分离，melband 另加 MDX23C 二次清理）：melband-roformer-hi / karaoke-roformer-hi
 milikara calibrate work/song --mark L0001 12950    # 标记首音
 milikara calibrate work/song --check L0030 95120   # 中段检查
 milikara align work/song                      # --role vocals 使用人声；--lines L0005 局部重跑

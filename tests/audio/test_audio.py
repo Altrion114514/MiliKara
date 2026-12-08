@@ -350,7 +350,66 @@ def test_classify_outputs(tmp_path):
 def test_presets():
     names = {p.name for p in separation.PRESETS}
     assert {"bs-roformer", "melband-roformer"} <= names
+    assert {"mdx23c-instvoc", "kim-vocal-2", "instvoc-duality-v2",
+            "melband-roformer-hi", "karaoke-roformer-hi"} <= names
     assert separation.get_preset("model_bs_roformer_ep_317_sdr_12.9755.ckpt").name == "bs-roformer"
+    hi = separation.get_preset("melband-roformer-hi")
+    assert hi.pitch_down_semitones == 3 and hi.cleanup_model_filename
+
+
+def test_pitch_shift_round_trip_preserves_origin_and_length():
+    sr = 44100
+    x = np.zeros((2, sr), np.float32)
+    x[:, int(0.5 * sr)] = 1.0
+    lowered, shifted_sr = separation._pitch_down(x, sr, 3)
+    assert shifted_sr > sr
+    assert abs(lowered.shape[1] - round(sr * 2 ** 0.25)) <= 1
+    restored = resample.resample(lowered, shifted_sr, sr)
+    assert restored.shape == (2, sr)
+    assert int(np.argmax(np.abs(restored[0]))) == int(0.5 * sr)
+
+
+def test_separate_pitch_shift_and_cleanup_two_pass(tmp_path, monkeypatch):
+    """-hi presets: input shifted down before pass 1, stems shifted back, then the instrumental
+    is separated once more (cleanup) and what it catches joins the vocals stem."""
+    import soundfile as sf
+
+    from kara_align.audio import separation as S
+
+    sr, samples = 44100, 352800
+    rng = np.random.default_rng(0)
+    source = rng.standard_normal((samples, 2)).astype(np.float32) * 0.1
+    src = tmp_path / "song.wav"
+    sf.write(src, source, sr, subtype="FLOAT")
+    monkeypatch.setattr(S, "ensure_available", lambda: "test")
+    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
+import json, sys
+from pathlib import Path
+import soundfile as sf
+args = json.loads(sys.argv[1])
+audio, sr = sf.read(args["input"], always_2d=True)
+out = Path(args["out_dir"])
+name = Path(args["input"]).stem
+cleanup = name == "cleanup_input"
+v, i = out / f"{name}_(Vocals).wav", out / f"{name}_(Instrumental).wav"
+sf.write(v, audio * (0.1 if cleanup else 0.5), sr)
+sf.write(i, audio * (0.9 if cleanup else 0.5), sr)
+print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+""")
+
+    result = S.separate(src, tmp_path / "separation", "melband-roformer-hi")
+
+    vocals, vsr = io.load_audio(result.vocals_path)
+    instrumental, isr = io.load_audio(result.instrumental_path)
+    assert vsr == isr == sr
+    assert vocals.shape == instrumental.shape == (2, samples)
+    shifted_sr = round(sr * 2 ** 0.25)
+    roundtrip = resample.resample(resample.resample(np.moveaxis(source, -1, 0), sr, shifted_sr), shifted_sr, sr)
+    pass1_inst = 0.5 * roundtrip
+    assert np.allclose(instrumental, 0.9 * pass1_inst, atol=1e-4)
+    assert np.allclose(vocals, 0.5 * roundtrip + 0.1 * pass1_inst, atol=1e-4)
+    assert result.report["config"]["pitch_down_semitones"] == 3
+    assert result.report["cleanup_pass"]["model_filename"] == "MDX23C-8KFFT-InstVoc_HQ.ckpt"
 
 
 def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):

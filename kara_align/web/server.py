@@ -454,8 +454,9 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         return {"text": report(task=t, job=j)}
 
     @app.post("/api/tasks")
-    async def add_task(file: UploadFile = File(...), lyrics: str = Form(...), mode: str = Form("lrc"),
-                       name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None)):
+    async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
+                       name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None),
+                       audio: Optional[UploadFile] = File(None)):
         from ..audio.io import AudioError, validate_upload
         from ..pipeline import QueueElsewhere
 
@@ -482,12 +483,25 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                 (Path(td) / "bg").mkdir()
                 bg_tmp = Path(td) / "bg" / bg_name
                 await _save_upload(background, bg_tmp, MAX_AUDIO_BYTES)
+            au_tmp, au_name = None, ""
+            if audio is not None and (audio.filename or "").strip():
+                # 只分离人声模式的独立音源（可选）：用它的声音做分离，视频只出画面
+                au_name = _upload_name(audio.filename, "audio")
+                (Path(td) / "au").mkdir()
+                au_tmp = Path(td) / "au" / au_name
+                au_size = await _save_upload(audio, au_tmp, MAX_AUDIO_BYTES)
+                try:
+                    with open(au_tmp, "rb") as f:
+                        validate_upload(au_name, f.read(64), au_size, MAX_AUDIO_BYTES)
+                except AudioError as e:
+                    raise HTTPException(400, _clean(str(e), td, au_name)) from e
             # moving the upload and resolving the style run in a thread: the server keeps answering
             try:
                 t = await run_in_threadpool(tq.add, media=tmp, filename=fname, lyrics=lyrics, mode=mode, name=name,
-                                            style=opts, background=bg_tmp, background_filename=bg_name)
+                                            style=opts, background=bg_tmp, background_filename=bg_name,
+                                            audio=au_tmp, audio_filename=au_name)
             except S.ServiceError as e:
-                raise HTTPException(400, _clean(str(e), td, bg_name or fname)) from e
+                raise HTTPException(400, _clean(str(e), td, bg_name or au_name or fname)) from e
         finally:
             shutil.rmtree(td, ignore_errors=True)
         return t.model_dump(mode="json")

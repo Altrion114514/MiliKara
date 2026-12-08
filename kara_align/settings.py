@@ -126,9 +126,9 @@ class TaskStyleOptions(_Base):
 
 
 class SimpleSettings(_Base):
-    default_mode: Literal["plain", "lrc"] = "lrc"
+    default_mode: Literal["plain", "lrc", "separate"] = "lrc"
     separate: bool = True
-    separation_preset: str = "melband-roformer"
+    separation_preset: str = "karaoke-roformer"
     separation_device: Literal["auto", "cpu"] = "auto"
     # LRC offset of new tasks: "manual" = mark the first line when adding; "auto" = detected after
     # separation, asked only when unsure (pipeline.stage_calibrate)
