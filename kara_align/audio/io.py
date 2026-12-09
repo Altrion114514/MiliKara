@@ -172,17 +172,36 @@ def is_av3a(path: PathLike, cancel=None) -> bool:
     return (info.get("codec_tag_string") or "").lower() == "av3a" and not info.get("codec_name")
 
 
+def _av3a_decoder_candidates() -> list[Path]:
+    """Default places a MOLAN-AV3A CLI is picked up from without any setting."""
+    exe = "molan-av3a.exe" if sys.platform.startswith("win") else "molan-av3a"
+    home = Path(os.environ.get("KARA_ALIGN_HOME") or Path.home() / ".kara_align")
+    cands = [home / "decoders" / "MOLAN-AV3A" / exe]
+    local = os.environ.get("LOCALAPPDATA")  # Windows per-user app data
+    if local:
+        cands.append(Path(local) / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    if sys.platform == "darwin":
+        cands.append(Path.home() / "Library" / "Application Support" / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    else:
+        cands.append(Path.home() / ".local" / "share" / "MiliKara" / "decoders" / "MOLAN-AV3A" / exe)
+    return cands
+
+
 def _av3a_decoder_path() -> Optional[Path]:
     configured = os.environ.get("KARA_ALIGN_AV3A_DECODER", "").strip().strip('"')
-    if not configured:
-        return None
-    path = Path(configured).expanduser()
-    if path.is_file():
-        return path
-    found = shutil.which(configured)
-    if found:
-        return Path(found)
-    raise AudioError(f"KARA_ALIGN_AV3A_DECODER 指定的解码器不存在：{configured}")
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_file():
+            return path
+        found = shutil.which(configured)
+        if found:
+            return Path(found)
+        raise AudioError(f"KARA_ALIGN_AV3A_DECODER 指定的解码器不存在：{configured}")
+    for cand in _av3a_decoder_candidates():
+        if cand.is_file():
+            return cand
+    found = shutil.which("molan-av3a")
+    return Path(found) if found else None
 
 
 def _decode_av3a(path: PathLike, decoder: Path, cancel=None) -> tuple[np.ndarray, int]:
@@ -237,7 +256,8 @@ def _ffmpeg_decode(path: PathLike, cancel=None) -> tuple[np.ndarray, int]:
         raise AudioError(
             "检测到 AVS3-P3 / Audio Vivid 音频（MP4 标记 av3a），当前 FFmpeg 没有对应解码器。"
             "请改用支持 AV3A 的 FFmpeg（KARA_ALIGN_FFMPEG），或将 KARA_ALIGN_AV3A_DECODER "
-            "设为有使用许可的解码器程序（可用 MOLAN-AV3A CLI，或接收“输入 .av3a 音频包 输出 .wav”两个参数的程序）。"
+            "设为有使用许可的解码器程序（可用 MOLAN-AV3A CLI，或接收“输入 .av3a 音频包 输出 .wav”两个参数的程序）；"
+            "也可以把 MOLAN-AV3A 放在 decoders/MOLAN-AV3A/ 下（设置目录、%LOCALAPPDATA%\\MiliKara 或 PATH 里，会自动识别）。"
             "也可先用支持 Audio Vivid 的播放器导出 WAV/FLAC。"
         )
     cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",

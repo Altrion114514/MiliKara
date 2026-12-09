@@ -98,12 +98,37 @@ def test_mp3_decode_trims_priming(tmp_path):
 
 def test_av3a_without_decoder_reports_the_missing_codec(monkeypatch):
     monkeypatch.delenv("KARA_ALIGN_AV3A_DECODER", raising=False)
+    monkeypatch.setattr(io, "_av3a_decoder_candidates", lambda: [])
+    monkeypatch.setattr(io.shutil, "which", lambda _name: None)
     monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
         "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
     })
 
     with pytest.raises(io.AudioError, match="Audio Vivid.*当前 FFmpeg 没有对应解码器"):
         io._ffmpeg_decode("song.m4a")
+
+
+def test_av3a_decoder_auto_discovered_from_default_folder(monkeypatch, tmp_path):
+    import soundfile as sf
+
+    monkeypatch.delenv("KARA_ALIGN_AV3A_DECODER", raising=False)
+    decoder = tmp_path / "decoders" / "MOLAN-AV3A" / "molan-av3a.exe"
+    decoder.parent.mkdir(parents=True)
+    decoder.write_bytes(b"")
+    monkeypatch.setattr(io, "_av3a_decoder_candidates", lambda: [decoder])
+    monkeypatch.setattr(io, "_ffprobe_stream", lambda *_args, **_kwargs: {
+        "codec_name": None, "codec_tag_string": "av3a", "sample_rate": 44100, "channels": 12,
+    })
+
+    def fake_run_tool(cmd, **kwargs):
+        assert kwargs["what"] == "MOLAN-AV3A 解码器"  # molan-av3a: `decode <in> <out>`, no packet extraction
+        assert cmd[:2] == [str(decoder), "decode"]
+        sf.write(cmd[3], np.zeros((128, 12), dtype=np.float32), 44100)
+        return 0, b"", ""
+
+    monkeypatch.setattr(io, "run_tool", fake_run_tool)
+    audio, sample_rate = io._ffmpeg_decode("song.m4a")
+    assert sample_rate == 44100 and audio.shape == (12, 128)
 
 
 def test_is_av3a_checks_codec_tag_and_decoder_availability(monkeypatch):

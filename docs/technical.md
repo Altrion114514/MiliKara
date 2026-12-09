@@ -11,7 +11,7 @@
 - 模型：`$KARA_ALIGN_MODELS`，否则是程序目录下的 `models/`（源码目录或解压即用的程序包；以 pip 包安装时是 `~/.kara_align/models`）。对齐模型在 `models/alignment/`（Hugging Face 的目录结构，加载时显式传入 `cache_dir`；第一次使用时若默认的 Hugging Face 缓存里已有就复制过来），分离模型在 `models/separation/`（作为分离器的 `model_file_dir`；以前放在 `/tmp/audio-separator-models` 或 `~/.kara_align/models/separation` 的会移过来）。模型只在第一次使用时下载，之后离线可用。
 - 设置、字幕预设、声学分数缓存：`$KARA_ALIGN_HOME`（默认 `~/.kara_align`）。缓存可以随时清空。
 - 项目：`milikara serve --root <目录>`（默认 `~/.kara_align/projects`）下每个项目一个文件夹（`project.json`、按内容指纹命名的 `assets/`、`exports/`）；极简模式的任务队列在 `<目录>/.tasks/`。
-- `ffmpeg` 路径可用 `KARA_ALIGN_FFMPEG` 指定。M4A 中的 AVS3-P3 / Audio Vivid（`av3a`）不在普通 FFmpeg 解码器支持范围内；可改用带该解码器的 FFmpeg，或将 `KARA_ALIGN_AV3A_DECODER` 指向有使用许可的外部解码器。若路径名为 `molan-av3a`（或 `molan-av3a.exe`），MiliKara 会直接调用 `molan-av3a decode <M4A> <临时 WAV>`；其他可执行程序接收 `.av3a` 包文件和输出 `.wav` 路径两个参数，`.py` 文件由当前 Python 运行。解码后的音频按常规 WAV 读取；未配置解码器时，导入会提示具体格式和解决方法。
+- `ffmpeg` 路径可用 `KARA_ALIGN_FFMPEG` 指定。M4A 中的 AVS3-P3 / Audio Vivid（`av3a`）不在普通 FFmpeg 解码器支持范围内；可改用带该解码器的 FFmpeg，或将 `KARA_ALIGN_AV3A_DECODER` 指向有使用许可的外部解码器；也可以不做任何设置，直接把 MOLAN-AV3A 放到设置目录（`$KARA_ALIGN_HOME`）或 `%LOCALAPPDATA%\MiliKara`（macOS：`~/Library/Application Support/MiliKara`，Linux：`~/.local/share/MiliKara`）下的 `decoders/MOLAN-AV3A/` 里，或放进 PATH，会自动识别。若路径名为 `molan-av3a`（或 `molan-av3a.exe`），MiliKara 会直接调用 `molan-av3a decode <M4A> <临时 WAV>`；其他可执行程序接收 `.av3a` 包文件和输出 `.wav` 路径两个参数，`.py` 文件由当前 Python 运行。解码后的音频按常规 WAV 读取；未配置解码器时，导入会提示具体格式和解决方法。
 - 人声分离模型按双声道输入运行：单声道会复制为双声道；AV3A 解码器输出的 12 声道按其扬声器顺序下混为立体声，其他未知多声道布局先平均为单声道再复制。只转换临时分离输入，不改原曲；无人声段拼接也会将多声道原曲下混到分轨声道数。烧录“原唱”时，AV3A 或多声道原曲也会先解码并生成临时双声道 WAV，不会直接交给 FFmpeg 解码。
 
 ## WebUI 的访问限制
