@@ -121,3 +121,42 @@ def test_normalize_ranges_empty_and_bad():
     assert normalize_ranges([], 300.0) == []
     with pytest.raises(ValueError):
         normalize_ranges([("x", 10)], 300.0)
+
+
+def test_trim_audible_gaps_trims_around_singing():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(1)
+    # 0–40 s sung at a steady level; 40–60 s is a candidate gap with a sung burst at 45–47 s
+    x = np.zeros(60 * sr, dtype=np.float32)
+    x[: 40 * sr] = 0.08 * rng.standard_normal(40 * sr)
+    x[45 * sr: 47 * sr] = 0.08 * rng.standard_normal(2 * sr)
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == [(40.0, 45.0), (47.0, 60.0)]
+    assert rejected == [(45.0, 47.0)]
+
+
+def test_trim_audible_gaps_rejects_fully_sung_gap():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(2)
+    x = 0.08 * rng.standard_normal(60 * sr).astype(np.float32)  # the whole song sings (misdetected gap)
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == []
+    assert rejected == [(40.0, 60.0)]
+
+
+def test_trim_audible_gaps_quiet_gap_passes_and_silent_vocals_disable():
+    from kara_align.audio.splice import trim_audible_gaps
+
+    sr = 8000
+    rng = np.random.default_rng(3)
+    x = np.zeros(60 * sr, dtype=np.float32)
+    x[: 40 * sr] = 0.08 * rng.standard_normal(40 * sr)
+    x[41 * sr: 42 * sr] = 0.004 * rng.standard_normal(sr)  # reverb-level residue stays
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], x, sr)
+    assert kept == [(40.0, 60.0)] and rejected == []
+    kept, rejected = trim_audible_gaps([(40.0, 60.0)], np.zeros(60 * sr, dtype=np.float32), sr)
+    assert kept == [(40.0, 60.0)] and rejected == []

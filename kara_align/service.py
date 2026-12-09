@@ -1566,9 +1566,27 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
                        background_offset_s=bg_offset)
 
 
-def karaoke_splice_gaps(h: ProjectHandle) -> list[dict]:
-    """The auto-detected vocal-free stretches the burn's splice would use
-    (``[{start, end, label}]``, seconds + ``m:ss–m:ss``): the manual editor starts from these."""
+def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Cross-check candidate vocal-free gaps against the vocals stem (a high held note the
+    aligner ended early looks like an interlude).  No / stale stems: gaps pass through."""
+    from .audio.io import load_audio
+    from .audio.splice import trim_audible_gaps
+
+    v = h.project.asset("vocals")
+    if not gaps or v is None or not stems_current(h.project):
+        return gaps, []
+    try:
+        samples, sr = load_audio(asset_path(h, v), mono=True)
+    except Exception:
+        return gaps, []  # a stem that cannot be read must not block the burn
+    return trim_audible_gaps(gaps, samples, sr)
+
+
+def karaoke_splice_gaps(h: ProjectHandle) -> dict:
+    """The auto-detected vocal-free stretches the burn's splice would use: ``gaps``
+    (``[{start, end, label}]``, seconds + ``m:ss–m:ss``; the manual editor starts from these)
+    and ``rejected`` (same shape): stretches that looked vocal-free from the lyrics but still
+    have singing in the vocals stem, so they are left to the separated instrumental."""
     from .audio.splice import fmt_gap, vocal_free_gaps
 
     r, _ = _karaoke_inputs(h, None)
@@ -1576,8 +1594,9 @@ def karaoke_splice_gaps(h: ProjectHandle) -> list[dict]:
     if orig is None:
         raise ServiceError("请先上传原曲")
     total_s = orig.duration_ms / 1000.0
-    return [{"start": round(a, 3), "end": round(b, 3), "label": fmt_gap(a, b)}
-            for a, b in vocal_free_gaps(r.lines, total_s)]
+    gaps, rejected = _trim_gaps_by_vocals(h, vocal_free_gaps(r.lines, total_s))
+    entry = lambda a, b: {"start": round(a, 3), "end": round(b, 3), "label": fmt_gap(a, b)}
+    return {"gaps": [entry(a, b) for a, b in gaps], "rejected": [entry(a, b) for a, b in rejected]}
 
 
 def _analyze_karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
@@ -1712,7 +1731,10 @@ def _burn_mix(h: ProjectHandle, r, mix: dict, splice: bool, td: Path, warnings: 
     orig = h.project.asset("original")
     total_s = (orig.duration_ms if orig is not None else i.duration_ms) / 1000.0
     if splice_ranges is None:
-        gaps = vocal_free_gaps(r.lines, total_s)
+        gaps, rejected = _trim_gaps_by_vocals(h, vocal_free_gaps(r.lines, total_s))
+        if rejected:
+            warnings.append("这些段落人声分轨里仍有歌声（高音长音可能让对齐提前结束行），未替换为原曲："
+                            + "、".join(fmt_gap(a, b) for a, b in rejected))
         where = ""
     else:
         try:

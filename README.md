@@ -106,7 +106,7 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 本分支相对于 main 的工作进展（尚未发布的改动，详见各文件与 `docs/`）：
 
-- **无人声段拼接（消音保留器乐）**：烧录伴唱 / 降低人声视频时，前奏、间奏、尾奏等超过 8 秒没有人声的段落直接保留原曲，人声段才用消音伴奏——分离模型连同人声一起削掉的二胡、萨克斯等器乐得以保留（`kara_align/audio/splice.py`）。可按歌词自动检测，也可手动指定时间段（CLI `--splice` / `--splice-range`，API `splice` / `splice_ranges`），手动编辑器以自动检测结果为初始值。
+- **无人声段拼接（消音保留器乐）**：烧录伴唱 / 降低人声视频时，前奏、间奏、尾奏等超过 8 秒没有人声的段落直接保留原曲，人声段才用消音伴奏——分离模型连同人声一起削掉的二胡、萨克斯等器乐得以保留（`kara_align/audio/splice.py`）。可按歌词自动检测，也可手动指定时间段（CLI `--splice` / `--splice-range`，API `splice` / `splice_ranges`），手动编辑器以自动检测结果为初始值。**自动检测会用人声分轨复核**：高音长音可能让对齐提前结束行、把歌声误判成间奏，人声轨仍有歌声能量的段落会被裁掉 / 跳过（不替换为原曲），并在烧录警告和"填入自动检测结果"的提示里列出（`trim_audible_gaps`，API `splice-gaps` 新增 `rejected` 字段）。
 - **视频音高曲线**：烧录视频可选叠加音高曲线和实时估算音名（如 E6）；轻量单音 F0 跟踪（YIN 差分函数，`audio/pitch.py` + `karaoke/pitch.py`），优先分析当前人声分轨，没有时回退原曲并提示可能误判。只影响视频烧录，不改预览或 ASS 导出。
 - **AV3A / Audio Vivid 支持**：识别 MP4 中的 AVS3-P3（`av3a`）音频，可通过 `KARA_ALIGN_AV3A_DECODER` 配置外部解码器（MOLAN-AV3A 或"输入 .av3a 包、输出 .wav"的程序）；12 声道输出按扬声器顺序下混为立体声，其他未知多声道先平均再复制（`audio/io.py`、`audio/resample.py` 的 `to_stereo`）。
 - **区间二次分离**：分离页可按时间段对原曲 / 人声 / 伴奏做局部二次分离，试听每段结果后一键应用更新两条分轨（API `separation-ranges/preview|apply`）；RoFormer 模型输入补齐最短窗口，并新增保留和声的卡拉OK模型预设（karaoke-roformer）。

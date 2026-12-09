@@ -486,12 +486,13 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
   const setVocalPct = (v: number) => patch((s) => { s.output = { ...s.output, vocal_keep_pct: v }; });
 
   const fillAutoGaps = () => run(async () => {
-    const r = await api.get<{ gaps: { start: number; end: number; label: string }[] }>(ppath('/karaoke/splice-gaps'));
+    const r = await api.get<{ gaps: { start: number; end: number; label: string }[]; rejected?: { label: string }[] }>(ppath('/karaoke/splice-gaps'));
     setSpliceRanges(r.gaps.map((g) => {
       const [start, end] = g.label.split('–');
       return { start, end };
     }));
     if (r.gaps.length === 0) toast('warn', '没有检测到超过 8 秒的无人声段，请手动添加');
+    if (r.rejected?.length) toast('warn', '这些段落人声分轨里仍有歌声，已跳过不替换', r.rejected.map((x) => x.label).join('、'));
   }, '无法获取自动检测结果');
 
   const start = () => run(async () => {
@@ -574,7 +575,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
                   onChange={(e) => setSplice(e.target.checked)} aria-label="无人声段保留原曲" />
                 无人声段保留原曲
               </label>
-              <div className="text-xs text-subtle">前奏 / 间奏 / 尾奏（超过 8 秒没有人声的段落）直接使用原曲：二胡等被分离模型连同人声一起削掉的器乐得以保留；人声段仍用消音伴奏。只影响伴唱和降低人声。</div>
+              <div className="text-xs text-subtle">前奏 / 间奏 / 尾奏（超过 8 秒没有人声的段落）直接使用原曲：二胡等被分离模型连同人声一起削掉的器乐得以保留；人声段仍用消音伴奏。只影响伴唱和降低人声。自动检测按对齐行时间找段落，并用人声分轨复核——仍能听到歌声的段落会跳过并在烧录警告里列出；高音长音容易让对齐提前结束行，把歌声误判成间奏，有贴回原曲人声的风险，生成后请留意警告。</div>
               {splice && (
                 <div className="space-y-2 pt-1">
                   <Segmented size="sm" label="拼接方式" value={spliceMode} onChange={setSpliceMode}

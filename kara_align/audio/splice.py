@@ -23,6 +23,9 @@ MIN_GAP_S = 8.0   # shorter pauses stay the separated instrumental
 HEAD_S = 1.0      # switch back to the instrumental this long before a line starts
 TAIL_S = 1.2      # keep the instrumental this long after a line ends (reverb tail)
 FADE_S = 0.75     # raised-cosine crossfade at every switch
+VOCAL_RATIO = 0.25  # a frame whose vocals-stem RMS tops this fraction of the sung reference = singing
+GAP_FRAME_S = 1.0   # vocal-energy check resolution
+MIN_KEEP_S = 4.0    # after trimming audible parts away, shorter leftovers stay the instrumental
 
 
 def vocal_free_gaps(lines: Sequence, total_s: float, *, min_gap: float = MIN_GAP_S,
@@ -49,6 +52,53 @@ def vocal_free_gaps(lines: Sequence, total_s: float, *, min_gap: float = MIN_GAP
                 gaps.append((a, b))
         prev_end = max(prev_end, e)
     return gaps
+
+
+def trim_audible_gaps(gaps: Sequence[tuple[float, float]], vocals: np.ndarray, sample_rate: int,
+                      *, ratio: float = VOCAL_RATIO, frame_s: float = GAP_FRAME_S,
+                      min_keep_s: float = MIN_KEEP_S) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Shrink / drop candidate gaps whose vocals stem still carries singing-level energy.
+
+    Line times come from the alignment, and a high held note the aligner gave up on ends its
+    line early: the rest of the note then looks like an interlude and splicing the original
+    there would bring the vocals back.  The vocals stem is the independent witness: frames
+    above ``ratio`` × the median sung-level RMS are cut out of every gap.
+
+    Returns ``(kept, rejected)``: the gaps to splice (quiet pieces ≥ ``min_keep_s``) and the
+    audible stretches left to the separated instrumental (for user-facing warnings).
+    """
+    x = np.asarray(vocals, dtype=np.float64)
+    if x.ndim == 2:
+        x = x.mean(axis=0)
+    frame = max(1, int(frame_s * sample_rate))
+    m = len(x) // frame
+    if m == 0 or not gaps:
+        return list(gaps), []
+    rms = np.sqrt((x[: m * frame].reshape(m, frame) ** 2).mean(axis=1))
+    in_gap = np.zeros(m, dtype=bool)
+    for a, b in gaps:
+        in_gap[int(a // frame_s): int(np.ceil(b / frame_s))] = True
+    ref = float(np.median(rms[~in_gap])) if np.any(~in_gap) else 0.0
+    if not np.isfinite(ref) or ref <= 1e-6:
+        return list(gaps), []
+    audible = rms > ratio * ref
+    kept: list[tuple[float, float]] = []
+    rejected: list[tuple[float, float]] = []
+    for a, b in gaps:
+        fa, fb = int(a // frame_s), min(int(np.ceil(b / frame_s)), m)
+        i = fa
+        while i < fb:
+            j = i + 1
+            while j < fb and audible[j] == audible[i]:
+                j += 1
+            s, e = max(a, i * frame_s), min(b, j * frame_s)
+            if audible[i]:
+                if e - s >= frame_s - 1e-9:
+                    rejected.append((s, e))
+            elif e - s >= min_keep_s:
+                kept.append((s, e))
+            i = j
+    return kept, rejected
 
 
 def parse_timepoint(v) -> float:

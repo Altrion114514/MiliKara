@@ -1264,9 +1264,10 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @app.get("/api/projects/{pid}/karaoke/splice-gaps")
     def karaoke_splice_gaps(pid: str):
-        """The auto-detected vocal-free stretches (for the burn's manual splice editor)."""
+        """The auto-detected vocal-free stretches (for the burn's manual splice editor),
+        plus ``rejected``: gaps skipped because the vocals stem still has singing there."""
         try:
-            return {"gaps": S.karaoke_splice_gaps(handle(pid))}
+            return S.karaoke_splice_gaps(handle(pid))
         except ServiceError as e:
             raise HTTPException(400, str(e)) from e
 
