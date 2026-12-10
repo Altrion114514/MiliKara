@@ -225,22 +225,20 @@ function SideColumn({ style, change, fonts, songInfo, saveInfoText, translated, 
     <div ref={styleCol} className="min-w-0 space-y-6 lg:sticky lg:top-4 lg:flex lg:max-h-[var(--fit-h)] lg:flex-col">
       <Card className="lg:flex lg:min-h-0 lg:flex-col">
         <CardHeader title={panel === 'style' ? '字幕样式' : '音高显示'}
-          help={panel === 'style' ? <HelpButton k="karaoke.style" /> : undefined}
-          actions={
-            <div className="flex items-center gap-2">
-              <Segmented size="sm" label="右侧面板" value={panel} onChange={setPanel}
-                options={[{ value: 'style', label: '字幕样式' }, { value: 'pitch', label: '音高显示' }]} />
-              {panel === 'style' && (
-                <Tip content="极简模式之后的任务完整使用这套样式（配色、布局、注音、翻译、歌曲信息、时间与特效）：第 4 步会切到“设置里的样式”，注音、翻译、歌曲信息跟随这套样式">
-                  <Button size="xs" variant="ghost" icon={<Sparkles className="size-3.5" />}
-                    onClick={() => run(async () => { await setSimpleDefault(style); toast('ok', '已设为极简模式默认样式', '第 4 步已改为使用“设置里的样式”'); }, '保存失败')}>
-                    设为极简默认
-                  </Button>
-                </Tip>
-              )}
-            </div>
-          } />
+          help={panel === 'style' ? <HelpButton k="karaoke.style" /> : undefined} />
         <CardBody className="pt-3 lg:flex lg:min-h-0 lg:flex-1 lg:flex-col">
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <Segmented size="sm" label="右侧面板" value={panel} onChange={setPanel}
+              options={[{ value: 'style', label: '字幕样式' }, { value: 'pitch', label: '音高显示' }]} />
+            {panel === 'style' && (
+              <Tip content="极简模式之后的任务完整使用这套样式（配色、布局、注音、翻译、歌曲信息、时间与特效）：第 4 步会切到“设置里的样式”，注音、翻译、歌曲信息跟随这套样式">
+                <Button size="xs" variant="ghost" icon={<Sparkles className="size-3.5" />} className="ml-auto"
+                  onClick={() => run(async () => { await setSimpleDefault(style); toast('ok', '已设为极简模式默认样式', '第 4 步已改为使用“设置里的样式”'); }, '保存失败')}>
+                  设为极简默认
+                </Button>
+              </Tip>
+            )}
+          </div>
           {panel === 'style' ? (
             <StylePanel style={style} onChange={change} fonts={fonts.families} defaultFont={fonts.default}
               storageKey="detail" fill

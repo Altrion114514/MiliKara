@@ -143,7 +143,7 @@ export function CardHeader({ title, description, icon, actions, help, className 
     <div className={cn('flex items-start gap-3 border-b border-line px-5 py-4', className)}>
       {icon && <div className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">{icon}</div>}
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1"><h3 className="text-[15px] font-semibold leading-6">{title}</h3>{help}</div>
+        <div className="flex min-w-0 items-center gap-1"><h3 className="truncate text-[15px] font-semibold leading-6">{title}</h3>{help}</div>
         {description && <p className="mt-0.5 text-[13px] leading-5 text-muted">{description}</p>}
       </div>
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
