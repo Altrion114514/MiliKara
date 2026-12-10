@@ -1872,7 +1872,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
     orig = h.project.asset("original")
     if orig is None:
         raise ServiceError("请先上传原曲")
-    # a background (picture / looped video) comes first, then the song's own video, then black
+    # a background (picture / video) comes first, then the song's own video, then black
     bg = _background_file(h) if background != "black" else None
     video = _video_file(h) if background != "black" and bg is None else None
     bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0

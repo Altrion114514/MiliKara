@@ -585,7 +585,7 @@ export interface CalibrationRequest {
 
 export interface PipelineTask {
   id: string; created: string; finished: string | null; name: string; mode: Mode; media_filename: string;
-  /** a picture / looped video shown behind the subtitles ('' = none) */
+  /** a picture / video shown behind the subtitles ('' = none) */
   background_filename?: string;
   /** 只分离人声模式：可选的独立分离音源（'' = 用视频内嵌音轨） */
   audio_filename?: string;

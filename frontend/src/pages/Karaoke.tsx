@@ -447,7 +447,7 @@ function pictureLabel(pic: PictureInfo): string {
   return pic.source === 'video' ? '原视频画面' : '纯黑背景';
 }
 
-/** Choose / replace / remove the picture or looped video shown behind the subtitles. */
+/** Choose / replace / remove the picture or video shown behind the subtitles. */
 function BackgroundControl({ pic }: { pic: PictureInfo }) {
   const project = useProject()!;
   const input = useRef<HTMLInputElement>(null);

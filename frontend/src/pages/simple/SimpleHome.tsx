@@ -110,7 +110,7 @@ export function SimpleHome() {
   const [mode, setMode] = useState<Mode>(settings?.simple.default_mode ?? 'lrc');
   // the form survives leaving the page (to the settings, the detailed mode …) until the task is added
   const [file, setFile] = usePageDraft<File | null>('simple.file', null);
-  // "video": the video's own picture; "audio": the song's audio + a picture / looped video behind the subtitles
+  // "video": the video's own picture; "audio": the song's audio + a picture / video behind the subtitles
   const [source, setSource] = usePageDraft<'video' | 'audio'>('simple.source', readSource);
   const [background, setBackground] = usePageDraft<File | null>('simple.background', null);
   // 只分离人声：可选的独立音源（音质更好时用它做分离，视频只出画面）

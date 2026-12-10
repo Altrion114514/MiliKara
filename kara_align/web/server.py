@@ -954,7 +954,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @app.put("/api/projects/{pid}/background")
     async def upload_background(pid: str, file: UploadFile = File(...)):
-        """A picture or a video (looped) shown behind the subtitles instead of the video / black."""
+        """A picture or a video (played from its offset, not looped) shown behind the subtitles instead of the video / black."""
         from ..karaoke.background import MAX_BACKGROUND_BYTES
 
         h = handle(pid)
