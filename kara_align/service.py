@@ -10,6 +10,7 @@ import copy
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -2587,6 +2588,9 @@ def line_span_ms(h: ProjectHandle, line_id: str) -> tuple[int, int]:
     return int(start), int(end)
 
 
+_RANGE_ROW = re.compile(r"区间 (\d+)/(\d+)")  # the preview's progress says "区间 i/N"; a line run says "第 i/N 行"
+
+
 def validate_line_reseparate(h: ProjectHandle, line_id: str, source: str, preset: str,
                              device: str = "auto") -> None:
     _check_reseparate_args(h, source, preset, device)
@@ -2637,7 +2641,8 @@ def reseparate_lines(h: ProjectHandle, line_ids: Sequence[str], source: str, pre
 
     def preview_progress(frac: float, message: str = "") -> None:
         if progress:
-            progress(0.8 * min(1.0, max(0.0, float(frac))), message)
+            # the preview counts "区间 1/2"; here the ranges are lyric lines
+            progress(0.8 * min(1.0, max(0.0, float(frac))), _RANGE_ROW.sub(r"第 \1/\2 行", message))
 
     preview = preview_separation_ranges(h, items, cancel=cancel, progress=preview_progress, device=device)
     if cancel is not None:
