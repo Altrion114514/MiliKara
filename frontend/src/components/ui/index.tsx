@@ -483,7 +483,7 @@ export function MultiToggle<T extends string>({ value, onChange, options, size =
     if (next.length) onChange(options.map((o) => o.value).filter((x) => next.includes(x)));
   };
   return (
-    <div className={cn('inline-flex rounded-lg bg-surface-2 p-0.5 ring-1 ring-line', className)} role="group" aria-label={label}>
+    <div className={cn('inline-flex max-w-full flex-wrap rounded-lg bg-surface-2 p-0.5 ring-1 ring-line', className)} role="group" aria-label={label}>
       {options.map((o) => {
         const on = value.includes(o.value);
         return (

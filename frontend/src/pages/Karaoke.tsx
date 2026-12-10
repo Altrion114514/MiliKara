@@ -595,8 +595,8 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
           <span className="text-xs text-muted">{pic.source === 'video' ? '时间已与原视频对齐（含音轨起点偏移）' : '时间从音频起点开始'}；使用当前结果和已保存的样式</span>
         </div>
 
-        <div className="grid gap-4 rounded-xl border border-line p-4 md:grid-cols-3">
-          <div className="space-y-1.5">
+        <div className="grid gap-4 rounded-xl border border-line p-4 md:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="min-w-0 space-y-1.5 md:col-span-2">
             <div className="text-[13px] font-medium">背景</div>
             <Segmented size="sm" label="背景" value={pic.source !== 'black' ? background : 'black'} onChange={setBackground}
               options={[{ value: 'auto', label: pic.source === 'background' ? (pic.kind === 'video' ? '背景视频' : '背景图片') : '原视频',
@@ -633,7 +633,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
               </div>
             )}
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <div className="text-[13px] font-medium">音频</div>
             <MultiToggle<AudioVersion> size="sm" label="音频" value={audios} onChange={setAudios} options={[
               { value: 'original', label: '原唱' },
@@ -643,11 +643,11 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
             ]} />
             <div className="text-xs text-subtle">可以多选：每种声音各生成一个视频</div>
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <div className="text-[13px] font-medium">画质</div>
             <Segmented size="sm" label="画质" value={quality} onChange={setQuality} options={[{ value: 'standard', label: '标准（较快）' }, { value: 'high', label: '高' }]} />
           </div>
-          <div className="space-y-1.5 md:col-span-3">
+          <div className="min-w-0 space-y-1.5 md:col-span-2">
             <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
               <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={pitch.enabled}
                 onChange={(e) => pitchPatch((p) => { p.enabled = e.target.checked; })} aria-label="显示音高曲线和音名" />
@@ -658,7 +658,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
             </div>
           </div>
           {audios.includes('mix') && canMix && (
-            <div className="space-y-1.5 md:col-span-3">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <div className="text-[13px] font-medium">人声保留</div>
               <SliderField name="人声保留" value={vocalPct} onChange={setVocalPct} min={0} max={100} step={1} unit="%"
                 trackClassName="min-w-40" />
@@ -666,7 +666,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
             </div>
           )}
           {(audios.includes('instrumental') || audios.includes('mix')) && canMix && (
-            <div className="space-y-1.5 md:col-span-3">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <label className="flex items-center gap-2 text-[13px] font-medium hover:bg-surface-2 rounded-lg px-1.5 py-1 cursor-pointer">
                 <input type="checkbox" className="size-4 shrink-0 accent-[var(--color-accent)]" checked={splice}
                   onChange={(e) => setSplice(e.target.checked)} aria-label="无人声段保留原曲" />
