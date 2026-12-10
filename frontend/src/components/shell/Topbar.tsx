@@ -1,5 +1,6 @@
 import * as Popover from '@radix-ui/react-popover';
 import { Download, Moon, Redo2, ScrollText, Sparkles, Sun, Undo2, X } from 'lucide-react';
+import { useState } from 'react';
 import { cn, fmtRelative } from '@/lib/format';
 import type { Job } from '@/lib/types';
 import { errorHint } from '@/lib/errorHints';
@@ -11,7 +12,8 @@ import { cancelJob, isOpenProject, JOB_LABELS, ppath, projectName, run, setTheme
 import { hasActiveTasks, setUi, useSimple } from '@/store/simple';
 import { redo, undo } from '@/store/edits';
 import { DownloadButton } from '@/components/DownloadButton';
-import { Badge, ConfirmButton, IconButton, Progress, Tip } from '@/components/ui';
+import { Badge, ConfirmButton, IconButton, Progress, Segmented, Tip } from '@/components/ui';
+import { TerminalLog } from './TerminalLog';
 
 export function Topbar() {
   const pv = useApp((s) => s.pv);
@@ -77,6 +79,7 @@ function JobsIndicator() {
   const history = useApp((s) => s.jobHistory);
   const pid = useApp((s) => s.pid);
   const inProject = useApp((s) => !!s.pv);
+  const [tab, setTab] = useState<'jobs' | 'terminal'>('jobs');
   const live = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
   const recent = Object.values(history)
     .filter((j) => !jobs.some((x) => x.id === j.id) && !['queued', 'running'].includes(j.status))
@@ -86,7 +89,7 @@ function JobsIndicator() {
   return (
     <Popover.Root>
       <Popover.Trigger asChild>
-        <button aria-label="运行日志与进度" title="运行日志：进行中的操作与最近完成"
+        <button aria-label="运行日志与进度" title="运行日志：任务进度，以及服务终端的输出"
           className={cn('focus-ring flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition',
             live.length ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg')}>
           {live.length ? (
@@ -101,7 +104,16 @@ function JobsIndicator() {
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content align="end" sideOffset={8} aria-label="运行日志"
-          className="z-50 max-h-[72vh] w-[24rem] max-w-[calc(100vw-1rem)] animate-in overflow-auto rounded-lg border border-line bg-surface p-2 shadow-[var(--shadow-pop)]">
+          className={cn('z-50 max-h-[80vh] animate-in overflow-auto rounded-lg border border-line bg-surface p-2 shadow-[var(--shadow-pop)]',
+            tab === 'terminal' ? 'w-[42rem] max-w-[calc(100vw-1rem)]' : 'w-[24rem] max-w-[calc(100vw-1rem)]')}>
+          <div className="mb-1 flex flex-wrap items-center gap-2 px-1 pt-0.5">
+            <Segmented size="sm" label="日志视图" value={tab} onChange={setTab}
+              options={[{ value: 'jobs', label: '任务进度' }, { value: 'terminal', label: '终端日志' }]} />
+            <span className="min-w-0 truncate text-[11px] text-subtle">
+              {tab === 'jobs' ? '进行中的操作与最近完成' : '服务进程的控制台输出'}
+            </span>
+          </div>
+          {tab === 'terminal' ? <TerminalLog /> : <>
           <div className="flex items-center justify-between px-2 pt-1 pb-2">
             <span className="text-xs font-semibold text-muted">进行中</span>
             <span className="text-[11px] text-subtle">{inProject ? '当前项目与其他操作' : ''}</span>
@@ -129,6 +141,7 @@ function JobsIndicator() {
           <div className="mt-2 border-t border-line px-2 pt-2 text-[11px] leading-4 text-subtle">
             任务在本地服务中运行；关闭页面后仍会继续，回来后这里会恢复进度。较长的对齐在 CPU 上可能要几分钟。
           </div>
+          </>}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

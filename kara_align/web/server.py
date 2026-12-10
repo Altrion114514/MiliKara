@@ -465,6 +465,17 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             j = {**jj.to_dict(), "detail": jj.detail}
         return {"text": report(task=t, job=j)}
 
+    @app.get("/api/logs")
+    def run_log(since: Optional[int] = None, limit: int = 400):
+        """The tail of what the service printed to its terminal (``milikara serve``'s console).
+
+        Without ``since``: the newest ``limit`` lines. With it: only the lines after that
+        ``n``, so the web UI can poll a long run without re-reading it.
+        """
+        from ..diagnostics import console
+
+        return console.tail(since, max(1, min(limit, 2000)))
+
     @app.post("/api/tasks")
     async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
                        name: str = Form(""), style: str = Form(""), background: Optional[UploadFile] = File(None),
