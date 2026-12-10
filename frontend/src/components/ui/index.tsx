@@ -511,20 +511,31 @@ export function MultiToggle<T extends string>({ value, onChange, options, size =
 
 // ------------------------------------------------------------------ Tabs
 
-export function Tabs({ value, onChange, tabs, className, extra }: {
+export function Tabs({ value, onChange, tabs, className, extra, variant = 'underline' }: {
   value: string; onChange: (v: string) => void; tabs: { value: string; label: ReactNode; content: ReactNode }[]; className?: string;
   /** beside the tabs, at the end of their row (e.g. a "?") */
   extra?: ReactNode;
+  /** underline: a rule under the labels (default); solid: a compact surface-2 segmented bar (Linear-like) */
+  variant?: 'underline' | 'solid';
 }) {
+  const solid = variant === 'solid';
   return (
     <RTabs.Root value={value} onValueChange={onChange} className={className}>
-      <div className="flex items-center gap-2 border-b border-line">
-      <RTabs.List className="flex min-w-0 flex-1 gap-1">
+      <div className={cn('flex items-center gap-2', solid ? '' : 'border-b border-line')}>
+      <RTabs.List className={cn(
+        'flex min-w-0 flex-1 gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        solid ? 'overflow-x-auto rounded-lg border border-line bg-surface-2/50 p-1' : 'overflow-x-auto',
+      )}>
         {tabs.map((t) => (
           <RTabs.Trigger
             key={t.value}
             value={t.value}
-            className="focus-ring -mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-[13px] font-medium text-muted transition hover:text-fg data-[state=active]:border-accent data-[state=active]:text-fg"
+            className={cn(
+              'focus-ring inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[13px] font-medium text-muted transition hover:text-fg',
+              solid
+                ? 'rounded-md px-2.5 py-1.5 text-[12.5px] hover:bg-surface/70 data-[state=active]:bg-surface data-[state=active]:text-fg data-[state=active]:shadow-[0_0_0_1px_var(--c-line)]'
+                : '-mb-px border-b-2 border-transparent px-2.5 py-2 data-[state=active]:border-accent data-[state=active]:text-fg sm:px-3',
+            )}
           >
             {t.label}
           </RTabs.Trigger>

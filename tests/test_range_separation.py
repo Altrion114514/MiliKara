@@ -91,6 +91,80 @@ def test_preview_is_cropped_and_apply_obeys_order_and_source(range_project, monk
         S.separation_range_preview_file(h, result["preview_id"], 0, "vocals")
 
 
+def test_keep_vocal_keeps_original_over_marked_lines(range_project, tmp_path):
+    from kara_align.models import Line, LyricsDoc
+
+    h, sr = range_project
+    # distinguishable waves: the separated accompaniment is 110 Hz, the vocal 440 Hz; the original
+    # is their sum and louder than the accompaniment
+    t = np.arange(sr * 10) / sr
+    inst = (0.1 * np.sin(2 * np.pi * 110 * t)).astype(np.float32)
+    vocal = (0.15 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    original = inst + vocal
+    for role, data in (("original", original), ("instrumental", inst), ("vocals", vocal)):
+        p = tmp_path / f"{role}-tone.wav"
+        sf.write(p, np.stack([data, data], axis=1), sr, subtype="FLOAT")
+        S.add_audio(h, p, role)
+    h.project.lyrics = LyricsDoc(lines=[
+        Line(text="keep", imported_start_ms=2000, imported_end_ms=4000, keep_vocal=True),
+        Line(text="drop", imported_start_ms=6000, imported_end_ms=7000),
+    ])
+    h.save()
+    assert S.keep_vocal_ranges(h) == [(2.0, 4.0)]
+    # the view exposes a version so the player reloads the instrumental when the marks change
+    assert S.project_view(h)["view"]["audio"]["instrumental"]["keep_vocal_hash"]
+    mix_path = tmp_path / "keep-vocal.wav"
+    S.export_mix(h, {"vocal_keep_pct": 0, "instrumental_pct": 100, "master": 1, "limiter": "none"},
+                 mix_path, save=False)
+    audio, _ = load_audio(mix_path)
+
+    def rms(x):
+        x = x.astype(np.float64)
+        return float(np.sqrt((x * x).mean()))
+
+    keep = slice(int(2.5 * sr), int(3.5 * sr))
+    bed = slice(int(5 * sr), int(6 * sr))
+    from kara_align.audio.splice import LEVEL_MATCH_TRIM_DB
+    trim = 10 ** (LEVEL_MATCH_TRIM_DB / 20)  # the retained stretch aims this far below the bed
+    # the kept stretch is still the original sound (440 Hz vocal included), at the accompaniment's
+    # loudness — not the raw original level, so switching into it does not jump
+    assert np.corrcoef(audio[0, keep], original[keep])[0, 1] > 0.99
+    assert abs(rms(audio[:, keep]) - trim * rms(audio[:, bed])) < 0.15 * trim * rms(audio[:, bed])
+    assert abs(rms(audio[:, keep]) - rms(original[keep])) > 0.3 * rms(original[keep])
+    # outside the mark the separated instrumental is kept unchanged
+    assert np.corrcoef(audio[0, bed], inst[bed])[0, 1] > 0.99
+    # the Export page's instrumental WAV download is spliced the same way
+    exported, _ = load_audio(S.export_audio_wav(h, h.project.asset("instrumental")))
+    assert np.corrcoef(exported[0, keep], original[keep])[0, 1] > 0.99
+    assert abs(rms(exported[:, keep]) - trim * rms(exported[:, bed])) < 0.15 * trim * rms(exported[:, bed])
+
+
+def test_line_reseparate_uses_the_line_range(range_project, monkeypatch):
+    from kara_align.audio.io import write_stem
+    from kara_align.models import Line, LyricsDoc
+
+    h, sr = range_project
+    h.project.lyrics = LyricsDoc(lines=[Line(text="line", imported_start_ms=2000, imported_end_ms=4000)])
+    h.save()
+    calls = {}
+
+    def separate(input_path, out_dir, preset, **kwargs):
+        audio, sample_rate = load_audio(input_path)
+        calls["samples"] = audio.shape[1]
+        vocals = write_stem(out_dir / "vocals", np.full((2, audio.shape[1]), 0.3, dtype=np.float32), sample_rate)
+        inst = write_stem(out_dir / "instrumental", np.full((2, audio.shape[1]), 0.4, dtype=np.float32), sample_rate)
+        return SeparationOutput(vocals, inst, {"model_filename": preset, "config": {}})
+
+    monkeypatch.setattr("kara_align.audio.separation.separate", separate)
+    out = S.reseparate_line(h, h.project.lyrics.lines[0].id, "instrumental", "melband-roformer")
+    assert (out["start_ms"], out["end_ms"]) == (2000, 4000)
+    # the 2 s line plus the 1.2 s context on each side is what the model ran on
+    assert calls["samples"] >= int(4.4 * sr)
+    instrumental, _ = load_audio(S.asset_path(h, h.project.asset("instrumental")))
+    assert np.allclose(instrumental[:, int(2.5 * sr):int(3.5 * sr)], 0.4, atol=1e-3)
+    assert np.allclose(instrumental[:, int(5.0 * sr):int(6.0 * sr)], 0.2, atol=1e-3)
+
+
 def test_apply_refuses_preview_when_base_stems_changed(range_project, monkeypatch, tmp_path):
     from kara_align.audio.io import write_stem
 

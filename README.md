@@ -90,7 +90,7 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 默认打开**极简模式**：
 
-1. **放入视频**（或切换到“音频 + 背景”，放入音频和一张背景图 / 一段循环播放的背景视频）。
+1. **放入视频**（或切换到“音频 + 背景”，放入音频和一张背景图 / 一段背景视频）。
 2. **粘贴歌词**：网易云 / QQ 音乐的歌曲链接（会自动取歌词和翻译），或直接粘贴 LRC / 纯文本歌词。
 3. 选好字幕配色，点 **开始制作**。
 4. 几秒后会弹出波形，**标出第一句开始唱的位置**（设置里也可以改成自动检测）；AI 注音选的是“手动（网页聊天）”时，接着把提示词发给 AI 并粘贴回复。
@@ -122,11 +122,37 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **分离默认预设改为 karaoke-roformer**：只剥主唱、和声留在伴奏里；要提取全部人声（含和声）时选 `melband-roformer`。
 - **只分离人声模式**（极简模式第三种模式 `separate`）：只需要视频、不需要歌词和字幕，流程为 导入 → 人声分离 → 合成伴奏视频（原视频画面 + 伴奏，无字幕；输入只有音频时导出伴奏 m4a）。可上传独立音源（如无损音频）代替视频内嵌音轨做分离。API `POST /api/tasks` 接受 `mode=separate` 和可选的 `audio` 文件；产物由 `service.offvocal_video` 合成。
 
+**第三批改动（2026-12-10）：**
+
+- **不参与分离（保留原声在伴奏里）**：在“音频与歌词 → 当前歌词”勾选几行后点“不参与分离”，这些行的时间范围改用原曲声音替换伴奏（`Line.keep_vocal`；输出时拼接，不改存盘分轨）。应用内伴奏试听（`playback.wav` 的 instrumental 响应）、播放器“试听此混音”、降低人声的视频 / 混音、单独导出的伴奏、导出页的伴奏 WAV 都会保留这些行；标记或行时间变化时 `view.audio.instrumental.keep_vocal_hash` 变化，播放器自动重载。拼接做**响度匹配**：每段原声按附近 8 秒伴奏的典型 RMS 再压低 2 dB（`LEVEL_MATCH_TRIM_DB`），切换不会突兀；相邻很近的保留段会合并，避免交叉淡化重叠。合并 / 拆分歌词会保留该标记。分离后仍多余的残留人声用按行二次分离处理。
+- **按行二次分离**：移除注音与分离页的“按区间二次分离”区块；人工检查的“单元”页新增“二次分离人声”，在“局部重跑”后新增“二次分离”标签。自动取当前歌词行的时间（对齐结果或 LRC / 有效时间，两侧各 1.2 秒上下文后裁回），可选输入音轨（伴奏 / 原曲 / 人声）与分离模型，结果直接写入分轨（`POST /api/projects/{pid}/lines/{line_id}/reseparate`，Job `line-reseparate`），随后切到伴奏 / 混音用“循环试听整行”确认；若该行标记了“不参与分离”会提示先取消标记。
+- **人工检查 UI（Linear 设计语言）**：按 [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 的 Linear DESIGN.md 重做：单一强调色、表面阶梯 + 发丝边框、4px 间距、8/12px 圆角、紧凑字号与负字距；标签合并为 4 个（单元 / 提示 / **对比** / 二次分离，候选与局部重跑合并到“对比”），改为分段条样式；详情区两排按钮左对齐、可换行；元信息面板改为 11px 标签 + 13px 值。设计规则同时写入工作区 skill `.github/skills/ui-design-language/SKILL.md` 和本 README 的“UI 设计参考”。
+- **Log 与进度可见**：顶栏“项目包”前新增常驻 **Log** 按钮：进行中的任务显示百分比、当前步骤、取消与诊断；最近任务列出当前项目最近 8 条完成 / 失败记录；刷新后可恢复服务端仍在运行的任务。人工检查里对齐进行中也会显示进度条、消息与取消。顶栏窄屏时隐藏撤销 / 重做 / 快捷键按钮与项目包文字，避免控件溢出。
+- **网易云 NCM 转换**：新增 `.ncm` 解密与转码（`audio/ncm.py` 纯 Python AES-128-ECB + RC4，`audio/convert.py` 调 ffmpeg），支持转成 MP3 / WAV / FLAC / M4A / WMA，可选码率、采样率、声道；“音频与歌词”页新增转换卡片，可直接下载或作为项目原曲（`POST /api/ncm/convert`）。
+- **背景视频不再循环**：背景视频按原长度播放，可用秒或毫秒设置偏移（支持负数在开头补黑），不足歌曲长度时补黑；预览与烧录使用同一套时间规则。新增“自动对齐”背景声音起点（`first_audible_ms`，`POST /api/projects/{pid}/karaoke/background-offset/suggest`），建议值可继续编辑。
+- **音高显示面板**：卡拉OK字幕页右栏可在“字幕样式 / 音高显示”之间切换，新增位置（上 / 下）、高度、曲线颜色与宽度、音名颜色与大小、网格、Hz 标注、不透明度等设置；ASS 生成与预览、烧录一致。
+- **一键确认全部读音**：注音与分离页新增“确认全部”，把仍待确认的读音一次性锁定（`POST /api/projects/{pid}/readings/confirm-all`），之后规则与 AI 不再覆盖。
+- **测试**：新增 NCM、按行二次分离、保留段响度匹配、背景偏移 / 不循环、音高面板、确认全部读音、以及人工检查 Log / 进度相关的前后端测试。
+
 ## 文档
 
 - **[使用教程](docs/tutorial.md)**：极简模式、详细模式、设置和常见问题，附截图。
 - **[HTTP API](docs/api.md)**：所有接口、参数和返回值，以及用脚本提交任务的例子。
 - [技术说明](docs/technical.md)：时间与数据约定、对齐算法、命令行、开发。
+
+## UI 设计参考
+
+前端（`frontend/src`，构建产物由 `kara-align serve` / `milikara serve` 从 `kara_align/web/static` 提供）遵循 [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 中 **Linear** 的 [DESIGN.md](https://github.com/VoltAgent/awesome-design-md/blob/main/design-md/linear.app/DESIGN.md) 原则。该仓库只作设计参考：不引入运行时依赖，也不复制其中的字体或素材；落地时使用本项目的语义 token（`frontend/src/index.css`）。
+
+- **单一强调色**：`--c-accent` 只用于主 CTA、焦点环和激活态；普通工具条按钮用 `secondary` / `outline` / `ghost`。
+- **表面阶梯 + 发丝边框**：`canvas → surface → surface-2 → surface-3`，1px `line` / `line-strong`；不用装饰性渐变、聚光灯卡片或大面积阴影。
+- **4px 间距体系**：4 / 8 / 12 / 16 / 24；密集工具条用 6–8px 间距。
+- **圆角阶梯**：按钮/输入 8px（`rounded-lg`），面板/卡片 12px（`rounded-xl`），标签与分段条 6–8px；不用胶囊按钮。
+- **紧凑排版**：正文 12.5–13px，标题 17px/600（`tracking-[-0.01em]`），元信息标签 11px/500 + `0.06–0.08em` 字距；时间与 ID 用等宽字体（`font-mono` + `.tabular`）。
+- **自适应靠换行，不靠压缩**：工具条 `flex-wrap`，标签 `whitespace-nowrap`；窄屏隐藏非必要的顶栏操作，而不是让内容溢出。
+- **只用设计系统原语**：优先组合 `frontend/src/components/ui` 中的组件；需要新样式时给原语加 variant（例如人工检查用的 `Tabs variant="solid"`），不要写一次性颜色/圆角。
+
+修改前端界面前请先阅读 skill [`.github/skills/ui-design-language/SKILL.md`](.github/skills/ui-design-language/SKILL.md)，其中包含 token 映射、规则和验证步骤。
 
 ## 许可与说明
 
