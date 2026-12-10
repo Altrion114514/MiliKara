@@ -172,6 +172,10 @@ class LineReseparateBody(BaseModel):
     device: Literal["auto", "cpu"] = "auto"
 
 
+class LinesReseparateBody(LineReseparateBody):
+    line_ids: list[str]
+
+
 class MarkBody(BaseModel):
     line_id: str
     marked_ms: int
@@ -1072,6 +1076,19 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                 h, body.preview_id, cancel=job.cancel_token, progress=progress_setter(job))
 
         return jm.submit("separation-range-apply", run, project_id=pid).to_dict()
+
+    @app.post("/api/projects/{pid}/lines/reseparate")
+    def lines_reseparate(pid: str, body: LinesReseparateBody):
+        """The 二次分离 tab's multi-select run: the selected lines' own spans, one job, one apply."""
+        h = handle(pid)
+        not_busy(pid)
+        guard(S.validate_lines_reseparate, h, body.line_ids, body.source, body.preset, body.device)
+
+        def run(job: Job):
+            return S.reseparate_lines(h, body.line_ids, body.source, body.preset, device=body.device,
+                                      cancel=job.cancel_token, progress=progress_setter(job))
+
+        return jm.submit("line-reseparate", run, project_id=pid).to_dict()
 
     @app.post("/api/projects/{pid}/lines/{line_id}/reseparate")
     def line_reseparate(pid: str, line_id: str, body: LineReseparateBody):

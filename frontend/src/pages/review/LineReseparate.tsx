@@ -20,7 +20,7 @@ const SOURCE_LABEL: Record<Source, string> = {
   vocals: '人声（清理人声里的残留）',
 };
 
-export function LineReseparate({ stat }: { stat: LineStats }) {
+export function LineReseparate({ stat, targets }: { stat: LineStats; targets: LineStats[] }) {
   const info = useApp((s) => s.info);
   const view = useView()!;
   const job = useJob('line-reseparate');
@@ -31,13 +31,22 @@ export function LineReseparate({ stat }: { stat: LineStats }) {
     presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
   const available = info?.separation_available ?? false;
   const stems = !!view.audio.vocals?.available && !!view.audio.instrumental?.available;
+  const selected = targets.length ? targets : [stat];
+  const runnable = selected.filter((t) => t.start !== null && t.end !== null);
+  const skipped = selected.length - runnable.length;
+  const multi = runnable.length > 1;
+  const totalMs = runnable.reduce((n, t) => n + ((t.end as number) - (t.start as number)), 0);
+  const kept = runnable.filter((t) => t.line.keep_vocal);
+  const runStart = runnable.length ? Math.min(...runnable.map((t) => t.start as number)) : null;
+  const runEnd = runnable.length ? Math.max(...runnable.map((t) => t.end as number)) : null;
   const range: [number, number] | null = stat.start !== null && stat.end !== null
     ? [stat.start, stat.end]
     : null;
 
   const start = () => run(async () => {
-    const j = await api.post<Job>(ppath(`/lines/${stat.line.id}/reseparate`), { source, preset, device: 'auto' });
-    trackJob(j, { label: '二次分离', onDone: (d) => {
+    const ids = runnable.map((t) => t.line.id);
+    const j = await api.post<Job>(ppath('/lines/reseparate'), { line_ids: ids, source, preset, device: 'auto' });
+    trackJob(j, { label: ids.length > 1 ? `二次分离 ${ids.length} 行` : '二次分离', onDone: (d) => {
       if (!isOpenProject(d.project_id)) return;
       return refreshProject();
     } });
@@ -53,10 +62,16 @@ export function LineReseparate({ stat }: { stat: LineStats }) {
     <div className="space-y-3.5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-64">
-          <div className="text-[11px] font-medium tracking-[0.08em] text-subtle">第 {stat.index + 1} 行</div>
-          <div className="mt-1 text-[17px] leading-6 font-semibold tracking-[-0.01em]">{stat.line.text}</div>
+          <div className="text-[11px] font-medium tracking-[0.08em] text-subtle">
+            {multi ? `已选 ${runnable.length} 行` : `第 ${stat.index + 1} 行`}
+          </div>
+          <div className="mt-1 text-[17px] leading-6 font-semibold tracking-[-0.01em]">
+            {multi ? `共 ${fmtMs(totalMs)} 的声音，逐行用各自的歌词时间` : stat.line.text}
+          </div>
           <div className="tabular mt-0.5 font-mono text-[11px] text-subtle">
-            {range ? `${fmtMs(range[0])} – ${fmtMs(range[1])}` : '该行没有时间，无法二次分离'}
+            {multi
+              ? `${runnable.length} 段${runStart !== null && runEnd !== null ? ` · ${fmtMs(runStart)} – ${fmtMs(runEnd)}` : ''}`
+              : range ? `${fmtMs(range[0])} – ${fmtMs(range[1])}` : '该行没有时间，无法二次分离'}
           </div>
         </div>
         <Button size="sm" variant="secondary" icon={<Play className="size-3.5 fill-current" />} onClick={playLine} disabled={!range}>
@@ -66,20 +81,35 @@ export function LineReseparate({ stat }: { stat: LineStats }) {
 
       <div className="space-y-1 text-[12.5px] text-muted">
         <div className="flex items-center gap-2">
-          <span>只对<b className="text-fg">这一行</b>的音频重新跑一次分离，完成后直接更新分轨，不用手动选区间。</span>
+          <span>
+            {multi
+              ? <>对勾选的 <b className="text-fg">每一行</b>取它自己的时间重新分离，<b className="text-fg">一次运行、一次写入分轨</b>。</>
+              : <>只对<b className="text-fg">这一行</b>的音频重新跑一次分离，完成后直接更新分轨，不用手动选区间。</>}
+          </span>
           <HelpButton k="review.reseparate" />
         </div>
         <p className="text-[11.5px] leading-5 text-subtle">
           伴奏里有没消干净的人声：输入音轨选“伴奏”；想把误分到伴奏里的声音拿回人声：也选“伴奏”，模型会把这段重新分开。
           改完后把底部播放器切到<b className="text-fg">伴奏</b>或<b className="text-fg">混音</b>，再用“循环试听整行”确认。
+          {multi && <> 模型对每行各跑一次，行数多时总时长按行累加。</>}
         </p>
       </div>
 
       {!available && <Callout tone="warn" title="未安装分离组件">请先在设置里安装分离组件并重启服务。</Callout>}
       {available && !stems && <Callout tone="info">请先在“注音与分离”里完成全曲分离。</Callout>}
-      {stat.line.keep_vocal && (
-        <Callout tone="warn" title="这一行标记了“不参与分离”">
-          伴奏试听 / 导出会在这几行保留原曲声音，所以这里重新分离的效果会被覆盖。要清理这里的人声，请先在“音频与歌词”取消这一行的“不参与分离”。
+      {skipped > 0 && (
+        <Callout tone="info" title={`跳过 ${skipped} 行`}>
+          这些行没有对齐时间，也没有可用的 LRC 时间，无法二次分离。
+        </Callout>
+      )}
+      {kept.length === 1 && (
+        <Callout tone="warn" title="有 1 行标记了“不参与分离”">
+          伴奏试听 / 导出会在这行保留原曲声音，所以这里重新分离的效果会被覆盖。要清理这里的人声，请先在“音频与歌词”取消这行的“不参与分离”。
+        </Callout>
+      )}
+      {kept.length > 1 && (
+        <Callout tone="warn" title={`其中 ${kept.length} 行标记了“不参与分离”`}>
+          伴奏试听 / 导出会在这些行保留原曲声音，所以这里重新分离的效果会被覆盖。要清理它们的人声，请先在“音频与歌词”取消这些行的“不参与分离”。
         </Callout>
       )}
 
@@ -100,17 +130,22 @@ export function LineReseparate({ stat }: { stat: LineStats }) {
 
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" size="sm" icon={<Scissors className="size-3.5" />}
-          loading={busy} disabled={!available || !stems || !range || busy} onClick={start}
-          disabledReason={!available ? '未安装分离组件' : !stems ? '请先完成全曲分离' : !range ? '该行没有时间' : null}>
-          开始二次分离
+          loading={busy} disabled={!available || !stems || !runnable.length || busy} onClick={start}
+          disabledReason={!available ? '未安装分离组件' : !stems ? '请先完成全曲分离'
+            : !runnable.length ? '所选行都没有时间' : null}>
+          {multi ? `二次分离所选 ${runnable.length} 行` : '开始二次分离'}
         </Button>
-        <span className="text-[11.5px] text-subtle">自动 · 1.2 秒上下文，结果直接写入分轨，可再次运行换模型</span>
+        <span className="text-[11.5px] text-subtle">
+          {multi
+            ? '每行 1.2 秒上下文；一次运行、一次写入分轨，可再次运行换模型'
+            : '自动 · 1.2 秒上下文，结果直接写入分轨，可再次运行换模型'}
+        </span>
       </div>
 
       {job && (
         <div className={job.status === 'failed' ? 'rounded-lg border border-danger/40 bg-danger-soft px-3.5 py-2.5' : 'rounded-lg border border-line bg-surface-2/40 px-3.5 py-2.5'}>
           <div className="flex items-center gap-2 text-[13px]">
-            <span className="font-medium">二次分离</span>
+            <span className="font-medium">二次分离{multi ? ` · ${runnable.length} 行` : ''}</span>
             <Badge tone={{ queued: 'neutral', running: 'accent', succeeded: 'ok', failed: 'danger', cancelled: 'neutral' }[job.status] as any}>
               {{ queued: '排队中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消' }[job.status]}
             </Badge>

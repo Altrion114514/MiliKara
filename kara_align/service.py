@@ -2589,6 +2589,13 @@ def line_span_ms(h: ProjectHandle, line_id: str) -> tuple[int, int]:
 
 def validate_line_reseparate(h: ProjectHandle, line_id: str, source: str, preset: str,
                              device: str = "auto") -> None:
+    _check_reseparate_args(h, source, preset, device)
+    start, end = line_span_ms(h, line_id)
+    if end - start < 20:
+        raise ServiceError("该行区间太短，无法二次分离")
+
+
+def _check_reseparate_args(h: ProjectHandle, source: str, preset: str, device: str) -> None:
     from .audio.separation import is_known_preset
 
     require_stems(h, "二次分离")
@@ -2598,9 +2605,55 @@ def validate_line_reseparate(h: ProjectHandle, line_id: str, source: str, preset
         raise ServiceError(f"未知的分离预设：{preset}")
     if device not in ("auto", "cpu"):
         raise ServiceError("分离设备只能是 auto 或 cpu")
-    start, end = line_span_ms(h, line_id)
-    if end - start < 20:
-        raise ServiceError("该行区间太短，无法二次分离")
+
+
+def validate_lines_reseparate(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
+                              device: str = "auto") -> list[tuple[str, int, int]]:
+    """Check every selected line, then return its distinct ``(line_id, start_ms, end_ms)``."""
+    _check_reseparate_args(h, source, preset, device)
+    ids = list(dict.fromkeys(str(x) for x in line_ids if str(x or "").strip()))
+    if not ids:
+        raise ServiceError("请先选择要二次分离的歌词行")
+    spans: list[tuple[str, int, int]] = []
+    for n, line_id in enumerate(ids):
+        try:
+            start, end = line_span_ms(h, line_id)
+        except ServiceError as e:
+            raise ServiceError(f"所选的第 {n + 1} 行：{e}") from None
+        if end - start < 20:
+            raise ServiceError(f"所选的第 {n + 1} 行区间太短，无法二次分离")
+        spans.append((line_id, start, end))
+    return spans
+
+
+def reseparate_lines(h: ProjectHandle, line_ids: Sequence[str], source: str, preset: str,
+                     device: str = "auto", cancel: Optional[CancelToken] = None,
+                     progress: Optional[Callable[[float, str], None]] = None) -> dict:
+    """Re-separate several lyric lines in one run: one preview for all their spans (so the stems
+    are written once, not once per line) and one apply.  Each line keeps its own aligned span."""
+    spans = validate_lines_reseparate(h, line_ids, source, preset, device)
+    items = [{"start_ms": start, "end_ms": end, "source": source, "preset": preset}
+             for _, start, end in spans]
+
+    def preview_progress(frac: float, message: str = "") -> None:
+        if progress:
+            progress(0.8 * min(1.0, max(0.0, float(frac))), message)
+
+    preview = preview_separation_ranges(h, items, cancel=cancel, progress=preview_progress, device=device)
+    if cancel is not None:
+        cancel.check()
+    if progress:
+        progress(0.85, f"应用二次分离（{len(spans)} 行）")
+    applied = apply_separation_ranges(
+        h, preview["preview_id"], cancel=cancel,
+        progress=(lambda f, m="": progress(0.85 + 0.15 * min(1.0, max(0.0, float(f))), m))
+        if progress else None)
+    return {"line_ids": [line_id for line_id, _, _ in spans],
+            "spans": [{"line_id": line_id, "start_ms": start, "end_ms": end}
+                      for line_id, start, end in spans],
+            "source": source, "preset": preset,
+            "assets": applied.get("assets", []),
+            "ranges_applied": applied.get("ranges_applied", len(spans))}
 
 
 def reseparate_line(h: ProjectHandle, line_id: str, source: str, preset: str,
@@ -2609,26 +2662,10 @@ def reseparate_line(h: ProjectHandle, line_id: str, source: str, preset: str,
     """Re-separate just one lyric line's audio and apply it to the stems at once.  The line's
     aligned (or LRC) span is the range; ``source`` picks which stem to feed the model
     (``instrumental`` to clean leftover vocals out of the accompaniment)."""
-    validate_line_reseparate(h, line_id, source, preset, device)
-    start, end = line_span_ms(h, line_id)
-
-    def preview_progress(frac: float, message: str = "") -> None:
-        if progress:
-            progress(0.8 * min(1.0, max(0.0, float(frac))), message)
-
-    preview = preview_separation_ranges(
-        h, [{"start_ms": start, "end_ms": end, "source": source, "preset": preset}],
-        cancel=cancel, progress=preview_progress, device=device)
-    if cancel is not None:
-        cancel.check()
-    if progress:
-        progress(0.85, "应用二次分离")
-    applied = apply_separation_ranges(
-        h, preview["preview_id"], cancel=cancel,
-        progress=(lambda f, m="": progress(0.85 + 0.15 * min(1.0, max(0.0, float(f))), m))
-        if progress else None)
-    return {"start_ms": start, "end_ms": end, "source": source, "preset": preset,
-            "assets": applied.get("assets", []), "ranges_applied": applied.get("ranges_applied", 1)}
+    out = reseparate_lines(h, [line_id], source, preset, device=device, cancel=cancel, progress=progress)
+    span = out["spans"][0]
+    return {"start_ms": span["start_ms"], "end_ms": span["end_ms"], "source": source, "preset": preset,
+            "assets": out["assets"], "ranges_applied": out["ranges_applied"]}
 
 
 def stems_current(p: Project) -> bool:

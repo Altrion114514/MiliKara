@@ -362,10 +362,25 @@ describe('interactions', () => {
     renderUI(<ReviewPage />);
     await userEvent.click(await screen.findByRole('button', { name: '二次分离人声' }));
     await userEvent.click(await screen.findByRole('button', { name: /开始二次分离/ }));
-    await waitFor(() => expect(api.find('POST', '/lines/')).toHaveLength(1));
-    const call = api.find('POST', '/lines/')[0];
-    expect(call.url).toMatch(/\/lines\/.+\/reseparate$/);
+    await waitFor(() => expect(api.find('POST', '/lines/reseparate')).toHaveLength(1));
+    const call = api.find('POST', '/lines/reseparate')[0];
     expect(call.body).toMatchObject({ source: 'instrumental', device: 'auto' });
+    expect((call.body as any).line_ids).toHaveLength(1);
+  });
+
+  it('review: 二次分离 runs on every checked line in one job', async () => {
+    seedStore('review');
+    const api = serverLike();
+    renderUI(<ReviewPage />);
+    const boxes = await screen.findAllByRole('checkbox', { name: /用于局部重跑或二次分离/ });
+    await userEvent.click(boxes[0]);
+    await userEvent.click(boxes[1]);
+    await userEvent.click(await screen.findByRole('tab', { name: /二次分离/ }));
+    await userEvent.click(await screen.findByRole('button', { name: /二次分离所选 2 行/ }));
+    await waitFor(() => expect(api.find('POST', '/lines/reseparate')).toHaveLength(1));
+    const body = api.find('POST', '/lines/reseparate')[0].body;
+    expect(body.line_ids).toHaveLength(2);
+    expect(new Set(body.line_ids).size).toBe(2);
   });
 
   it('review: adopting a bounded rerun requests replacement of locked units', async () => {

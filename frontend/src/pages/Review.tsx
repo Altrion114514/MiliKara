@@ -99,6 +99,9 @@ export function ReviewPage() {
   const manual = result.units.filter((u) => u.manual).length;
   const nIssues = result.issues.filter((i) => i.severity !== 'info').length;
   const rerunIds = checked.size ? [...checked] : selLineId ? [selLineId] : [];
+  // the 二次分离 tab works on the same checked lines (else the current one), like 局部重跑
+  const separateIds = new Set(rerunIds);
+  const separateTargets = stats.filter((s) => separateIds.has(s.line.id));
   // local reruns are compared inside their parent; one opened directly (e.g. “查看” on the align page) is listed too
   const parentSummaries = view.results.filter((r) => !(r.parent_result_id && !r.coverage.full) || r.id === result.id);
 
@@ -317,8 +320,8 @@ export function ReviewPage() {
                   },
                   {
                     value: 'separate',
-                    label: <><Scissors className="size-3.5" />二次分离</>,
-                    content: selStat ? <LineReseparate stat={selStat} /> : <EmptyState title="选择左侧的一行" />,
+                    label: <><Scissors className="size-3.5" />二次分离 {checked.size > 0 && <Badge tone="accent">{checked.size}</Badge>}</>,
+                    content: selStat ? <LineReseparate stat={selStat} targets={separateTargets} /> : <EmptyState title="选择左侧的一行" />,
                   },
                 ]}
               />

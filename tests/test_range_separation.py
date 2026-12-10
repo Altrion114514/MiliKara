@@ -165,6 +165,96 @@ def test_line_reseparate_uses_the_line_range(range_project, monkeypatch):
     assert np.allclose(instrumental[:, int(5.0 * sr):int(6.0 * sr)], 0.2, atol=1e-3)
 
 
+def test_reseparate_lines_handles_every_line_in_one_apply(range_project, monkeypatch):
+    from kara_align.audio.io import write_stem
+    from kara_align.models import Line, LyricsDoc
+
+    h, sr = range_project
+    h.project.lyrics = LyricsDoc(lines=[
+        Line(text="one", imported_start_ms=1000, imported_end_ms=2000),
+        Line(text="two", imported_start_ms=4000, imported_end_ms=5000),
+    ])
+    h.save()
+    runs: list[int] = []
+
+    def separate(input_path, out_dir, preset, **kwargs):
+        audio, sample_rate = load_audio(input_path)
+        runs.append(audio.shape[1])
+        vocals = write_stem(out_dir / "vocals", np.full((2, audio.shape[1]), 0.3, dtype=np.float32), sample_rate)
+        inst = write_stem(out_dir / "instrumental", np.full((2, audio.shape[1]), 0.4, dtype=np.float32), sample_rate)
+        return SeparationOutput(vocals, inst, {"model_filename": preset, "config": {}})
+
+    monkeypatch.setattr("kara_align.audio.separation.separate", separate)
+    ids = [ln.id for ln in h.project.lyrics.lines]
+    out = S.reseparate_lines(h, ids + ids[:1], "instrumental", "melband-roformer")
+    assert out["line_ids"] == ids  # the same line twice: run once, order kept
+    assert [(s["start_ms"], s["end_ms"]) for s in out["spans"]] == [(1000, 2000), (4000, 5000)]
+    assert out["ranges_applied"] == 2
+    assert len(runs) == 2  # one model run per line, all inside the one call
+    instrumental, _ = load_audio(S.asset_path(h, h.project.asset("instrumental")))
+    for start_s, end_s in ((1.0, 2.0), (4.0, 5.0)):
+        inside = instrumental[:, int((start_s + 0.2) * sr):int((end_s - 0.2) * sr)]
+        assert np.allclose(inside, 0.4, atol=1e-3)
+    assert np.allclose(instrumental[:, int(5.2 * sr):int(6.0 * sr)], 0.2, atol=1e-3)
+
+
+def test_reseparate_lines_reports_the_first_unusable_line(range_project):
+    from kara_align.models import Line, LyricsDoc
+
+    h, _ = range_project
+    h.project.lyrics = LyricsDoc(lines=[
+        Line(text="no time"),
+        Line(text="ok", imported_start_ms=1000, imported_end_ms=2000),
+    ])
+    h.save()
+    ids = [ln.id for ln in h.project.lyrics.lines]
+    with pytest.raises(S.ServiceError, match="所选的第 1 行"):
+        S.reseparate_lines(h, ids, "instrumental", "melband-roformer")
+    with pytest.raises(S.ServiceError, match="请先选择"):
+        S.reseparate_lines(h, [], "instrumental", "melband-roformer")
+
+
+def test_lines_reseparate_endpoint_runs_all_selected_lines(range_project, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from kara_align.models import Line, LyricsDoc
+    from kara_align.web.server import create_app
+
+    h, _ = range_project
+    h.project.lyrics = LyricsDoc(lines=[
+        Line(text="one", imported_start_ms=1000, imported_end_ms=2000),
+        Line(text="two", imported_start_ms=4000, imported_end_ms=5000),
+    ])
+    h.save()
+    root = tmp_path / "workspace"
+    root.mkdir()
+    pid = h.project.id
+    shutil.move(str(h.dir), str(root / pid))
+    seen: list[list[dict]] = []
+
+    def fake_preview(handle, items, cancel=None, progress=None, device="auto"):
+        seen.append(list(items))
+        return {"preview_id": "b" * 32, "device": device, "entries": items}
+
+    monkeypatch.setattr(S, "preview_separation_ranges", fake_preview)
+    monkeypatch.setattr(S, "apply_separation_ranges",
+                        lambda handle, preview_id, cancel=None, progress=None: {"ranges_applied": 2, "preview_id": preview_id})
+    ids = [ln.id for ln in h.project.lyrics.lines]
+    with TestClient(create_app(root)) as client:
+        response = client.post(f"/api/projects/{pid}/lines/reseparate",
+                               json={"line_ids": ids, "source": "instrumental", "preset": "melband-roformer"})
+        assert response.status_code == 200, response.text
+        job_id = response.json()["id"]
+        for _ in range(100):
+            job = client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        assert job["status"] == "succeeded", job
+        assert job["output"]["ranges_applied"] == 2
+        assert [s["line_id"] for s in job["output"]["spans"]] == ids
+    assert [ (item["start_ms"], item["end_ms"]) for item in seen[0] ] == [(1000, 2000), (4000, 5000)]
+
+
 def test_apply_refuses_preview_when_base_stems_changed(range_project, monkeypatch, tmp_path):
     from kara_align.audio.io import write_stem
 
