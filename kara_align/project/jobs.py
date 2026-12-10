@@ -6,6 +6,7 @@ succeeds; cancelled or failed jobs never produce a completed result.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import traceback
@@ -17,6 +18,8 @@ from ..interfaces import CancelToken, Cancelled
 from ..models import new_id, utcnow
 
 FINISHED_JOB_TTL_S = 3600.0  # finished jobs are forgotten after this
+
+_NUMBERS = re.compile(r"\d+")  # "已用 0:03" / "12%" tick: the same stage, only its numbers move
 
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 
@@ -179,15 +182,20 @@ class JobManager:
 
 
 def progress_setter(job: Job) -> Callable[[float, str], None]:
-    last = job.message
+    last_text = job.message
+    last_line = 0.0  # monotonic time of the last line written for this job
 
     def set_progress(frac: float, message: str = "") -> None:
-        nonlocal last
+        nonlocal last_text, last_line
         job.progress = max(0.0, min(1.0, float(frac)))
         if message:
             job.message = message
-            if message != last:  # stages, not every percent: one line per change
-                last = message
+            now = time.monotonic()
+            # stage changes go in at once; a ticker that only counts seconds is one line / 3 s
+            same_stage = _NUMBERS.sub("#", message) == _NUMBERS.sub("#", last_text)
+            if message != last_text and (last_line == 0.0 or not same_stage or now - last_line >= 3.0):
+                last_text = message
+                last_line = now
                 _console(job, f"{int(job.progress * 100)}% {message}")
         job.cancel_token.check()
     return set_progress

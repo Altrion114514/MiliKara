@@ -121,9 +121,12 @@ def test_a_job_writes_start_stage_and_end_lines_to_the_run_log():
     manager = JobManager()
     try:
         def work(job):
-            progress_setter(job)(0.2, "正在对齐")
-            progress_setter(job)(0.6, "正在对齐")  # the same stage: no second line
-            progress_setter(job)(1.0, "整理结果")
+            p = progress_setter(job)
+            p(0.2, "正在对齐")
+            p(0.6, "正在对齐")  # the same stage: no second line
+            p(0.7, "人声分离中（已用 0:00）")
+            p(0.8, "人声分离中（已用 0:01）")  # a ticker: only the numbers move, no extra line
+            p(1.0, "整理结果")
 
         job = manager.submit("align", work)
         for _ in range(200):
@@ -135,6 +138,7 @@ def test_a_job_writes_start_stage_and_end_lines_to_the_run_log():
         manager.shutdown()
     assert any("[对齐]" in t and "开始" in t for t in texts)
     assert sum("正在对齐" in t for t in texts) == 1
+    assert sum("人声分离中" in t for t in texts) == 1
     assert sum("整理结果" in t for t in texts) == 1
     assert any("[对齐]" in t and t.endswith("完成") for t in texts)
 

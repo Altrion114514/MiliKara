@@ -79,7 +79,7 @@ export function TerminalLog() {
   };
 
   return (
-    <div className="flex min-h-0 flex-col gap-2">
+    <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-1.5 px-1">
         <span className="text-[11px] text-subtle">与运行 milikara serve 的终端相同</span>
         <div className="ml-auto flex items-center gap-1">
@@ -96,7 +96,7 @@ export function TerminalLog() {
         </div>
       </div>
       <pre ref={box} onScroll={onScroll} aria-label="终端日志"
-        className="h-[min(56vh,26rem)] overflow-auto rounded-lg border border-line bg-canvas p-2 font-mono text-[11px] leading-[1.45] whitespace-pre-wrap break-words">
+        className="min-h-0 flex-1 overflow-auto rounded-lg border border-line bg-canvas p-2 font-mono text-[11px] leading-[1.45] whitespace-pre-wrap break-words">
         {gap && <span className="text-subtle">{'… 更早的日志已不在缓冲区里 …\n'}</span>}
         {lines.map((l) => <div key={l.n}>{l.text || '\u00A0'}</div>)}
         {!lines.length && !error && (
