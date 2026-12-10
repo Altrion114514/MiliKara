@@ -38,8 +38,8 @@ function loadBox(): Box {
   const h = clamp(num(saved?.h, fallback.h), MIN_H, Math.max(MIN_H, window.innerHeight - 16));
   return {
     w, h,
-    x: clamp(num(saved?.x, fallback.x), 8 - (w - 160), window.innerWidth - 120),
-    y: clamp(num(saved?.y, fallback.y), 4, window.innerHeight - 48),
+    x: clamp(num(saved?.x, fallback.x), 8, Math.max(8, window.innerWidth - w - 8)),
+    y: clamp(num(saved?.y, fallback.y), 4, Math.max(4, window.innerHeight - 48)),
   };
 }
 
@@ -91,7 +91,7 @@ function LogPanel({ onClose }: { onClose: () => void }) {
     const fit = () => setBox((b) => {
       const w = clamp(b.w, MIN_W, Math.max(MIN_W, window.innerWidth - 16));
       const h = clamp(b.h, MIN_H, Math.max(MIN_H, window.innerHeight - 16));
-      return { w, h, x: clamp(b.x, 8 - (w - 160), window.innerWidth - 120), y: clamp(b.y, 4, window.innerHeight - 48) };
+      return { w, h, x: clamp(b.x, 8, Math.max(8, window.innerWidth - w - 8)), y: clamp(b.y, 4, Math.max(4, window.innerHeight - 48)) };
     });
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
@@ -111,8 +111,8 @@ function LogPanel({ onClose }: { onClose: () => void }) {
     if (d.mode === 'move') {
       setBox({
         ...d.from,
-        x: clamp(e.clientX - d.dx, 8 - (d.from.w - 160), window.innerWidth - 120),
-        y: clamp(e.clientY - d.dy, 4, window.innerHeight - 48),
+        x: clamp(e.clientX - d.dx, 8, Math.max(8, window.innerWidth - d.from.w - 8)),
+        y: clamp(e.clientY - d.dy, 4, Math.max(4, window.innerHeight - 48)),
       });
     } else {
       setBox({
