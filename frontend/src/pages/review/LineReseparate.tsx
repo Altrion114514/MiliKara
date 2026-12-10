@@ -90,7 +90,7 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
         </div>
         <p className="text-[11.5px] leading-5 text-subtle">
           伴奏里有没消干净的人声：输入音轨选“伴奏”；想把误分到伴奏里的声音拿回人声：也选“伴奏”，模型会把这段重新分开。
-          改完后把底部播放器切到<b className="text-fg">伴奏</b>或<b className="text-fg">混音</b>，再用“循环试听整行”确认。
+          改完后把底部播放器切到刚处理的那条音轨（<b className="text-fg">伴奏</b>；清理的是人声分轨就切到<b className="text-fg">人声</b>），再用“循环试听整行”确认。
           {multi && <> 模型对每行各跑一次，行数多时总时长按行累加。</>}
         </p>
       </div>
