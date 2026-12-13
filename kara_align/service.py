@@ -23,8 +23,9 @@ import numpy as np
 
 from .interfaces import CancelToken, Emission
 from .models import (
-    AiRoundtrip, AlignConfig, AlignmentResult, AudioAsset, AudioSource, Issue, LineAnchor, LyricsDoc,
-    BackgroundAsset, MixSettings, Project, SourceSnapshot, UnitTiming, VideoAsset, new_id, stable_hash,
+    AiRoundtrip, AlignConfig, AlignmentResult, AudioAsset, AudioSource, Issue, Line, LineAnchor, LyricsDoc,
+    LyricsLink, BackgroundAsset, MixSettings, Project, SourceSnapshot, UnitTiming, VideoAsset, new_id,
+    stable_hash, utcnow,
 )
 from .project import store
 from .project.store import ProjectError
@@ -596,6 +597,156 @@ def _calibration_for_new_lyrics(p: Project, old: LyricsDoc) -> list[str]:
     newcal.checks = [c for c in cal.checks if same(c.line_id)]
     p.calibration = C.recheck(newcal, new)
     return msgs
+
+
+# ---------------------------------------------------------------------------
+# lyrics shared between projects
+# ---------------------------------------------------------------------------
+
+
+def link_revision(doc: LyricsDoc) -> str:
+    """Identity of everything a project-to-project lyrics sync copies (never the times)."""
+    return stable_hash([
+        doc.language, doc.meta.model_dump(mode="json"), doc.embedded_offset_raw,
+        doc.embedded_shift_ms, doc.embedded_offset_note,
+        [(ln.id, ln.text, ln.kind, ln.sing,
+          [s.model_dump(mode="json") for s in ln.segments],
+          ln.translation, ln.romanization, ln.voice, ln.singers,
+          [sp.model_dump(mode="json") for sp in ln.singer_spans],
+          ln.countdown, ln.keep_vocal, ln.confirmed)
+         for ln in doc.lines],
+    ])
+
+
+def lyrics_source_stats(doc: LyricsDoc) -> dict:
+    return {
+        "lines": len(doc.lines),
+        "sung": len(doc.sung_lines()),
+        "harmony": sum(1 for ln in doc.lines if ln.kind == "harmony"),
+        "readings": sum(1 for ln in doc.lines if any(s.units for s in ln.segments)),
+        "translations": sum(1 for ln in doc.lines if (ln.translation or "").strip()),
+    }
+
+
+def _copy_lyric_fields(dst: Line, src: Line) -> None:
+    """Everything the sync shares; the times, anchors and provenance stay this project's own."""
+    dst.text = src.text
+    dst.kind = src.kind
+    dst.sing = src.sing
+    dst.segments = [s.model_copy(deep=True) for s in src.segments]
+    dst.translation = src.translation
+    dst.romanization = src.romanization
+    dst.voice = src.voice
+    dst.singers = list(src.singers)
+    dst.singer_spans = [sp.model_copy(deep=True) for sp in src.singer_spans]
+    dst.countdown = src.countdown
+    dst.keep_vocal = src.keep_vocal
+    dst.confirmed = src.confirmed
+
+
+def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool = True) -> dict:
+    """Use ``source``'s lyrics here (text, 读音与发音单元, 翻译, 音译, 声部, 演唱者, 对齐开关 …).
+
+    The project keeps its own line times and anchors, because the audio is its own.  Re-syncing is
+    safe: a line is matched by the source line id it was imported from (or by position when the
+    lyrics were not imported from a project before), so readings edited in the source reach the same
+    lines here; lines added in this project are kept at the end.
+    """
+    import hashlib
+
+    with h.lock:
+        p = h.project
+        if source.id == p.id:
+            raise ServiceError("不能从自己导入歌词")
+        src = source.lyrics
+        if not src.lines:
+            raise ServiceError(f"项目「{source.name}」还没有歌词：先在它的“音频与歌词”里导入歌词")
+        old = p.lyrics
+        by_link: dict[str, Line] = {}
+        for ln in old.lines:
+            if ln.linked_from:
+                by_link.setdefault(ln.linked_from, ln)
+        used: set[int] = set()
+        lines: list[Line] = []
+        added = updated = 0
+        for i, s in enumerate(src.lines):
+            dst = by_link.get(s.id)
+            if dst is None:
+                # first import into a project that already has these lyrics: the same text at the
+                # same position is the same line, so its times / anchors stay attached to it
+                same = old.lines[i] if i < len(old.lines) else None
+                if same is not None and same.text == s.text and id(same) not in used:
+                    dst = same
+            if dst is None:
+                dst = Line(text=s.text)
+                added += 1
+            else:
+                used.add(id(dst))
+                updated += 1
+            _copy_lyric_fields(dst, s)
+            dst.linked_from = s.id
+            lines.append(dst)
+        kept_local = [ln for ln in old.lines if not ln.linked_from and id(ln) not in used]
+        lines.extend(kept_local)
+
+        doc = old.model_copy(deep=True)
+        doc.language = src.language
+        doc.meta = src.meta.model_copy(deep=True)
+        doc.embedded_offset_raw = src.embedded_offset_raw
+        doc.embedded_shift_ms = src.embedded_shift_ms
+        doc.embedded_offset_note = src.embedded_offset_note
+        doc.lines = lines
+        p.lyrics = doc
+
+        stats = lyrics_source_stats(src)
+        snap = SourceSnapshot(origin="project", kind="project", filename=f"{source.name}.lyrics",
+                              url=f"project:{source.id}", text="\n".join(ln.text for ln in src.lines),
+                              sha256=hashlib.sha256("\n".join(ln.text for ln in src.lines).encode("utf-8")).hexdigest(),
+                              fetched_meta={"project_id": source.id, "project_name": source.name})
+        if not any(x.origin == "project" and x.url == snap.url and x.sha256 == snap.sha256 for x in p.sources):
+            p.sources.append(snap)
+
+        messages = _calibration_for_new_lyrics(p, old)
+        p.lyrics_link = LyricsLink(project_id=source.id, name=source.name, revision=link_revision(src),
+                                   auto=auto, lines=stats["lines"], readings=stats["readings"],
+                                   translations=stats["translations"])
+        refresh_staleness(p)
+        h.save()
+        return {"added": added, "updated": updated, "kept_local": len(kept_local), **stats, "messages": messages}
+
+
+def set_lyrics_link_auto(h: ProjectHandle, auto: bool) -> None:
+    with h.lock:
+        if h.project.lyrics_link is None:
+            raise ServiceError("这个项目还没有关联其他项目的歌词")
+        h.project.lyrics_link.auto = bool(auto)
+        h.save()
+
+
+def unlink_lyrics(h: ProjectHandle) -> None:
+    """Stop syncing; the lyrics already here stay (they are ordinary lines again)."""
+    with h.lock:
+        if h.project.lyrics_link is None:
+            raise ServiceError("这个项目还没有关联其他项目的歌词")
+        h.project.lyrics_link = None
+        for ln in h.project.lyrics.lines:
+            ln.linked_from = None
+        h.save()
+
+
+def lyrics_link_view(h: ProjectHandle, source: Optional[Project]) -> Optional[dict]:
+    """What the UI shows about the link; ``stale`` means the source's lyrics changed since."""
+    link = h.project.lyrics_link
+    if link is None:
+        return None
+    out = {"project_id": link.project_id, "name": link.name, "auto": link.auto,
+           "synced_at": link.synced_at, "lines": link.lines, "readings": link.readings,
+           "translations": link.translations, "missing": source is None, "stale": False}
+    if source is not None:
+        out["name"] = source.name
+        out["stale"] = link_revision(source.lyrics) != link.revision
+        out["source_lines"] = len(source.lyrics.lines)
+    return out
 
 
 def prepare_readings_locked(p: Project, overwrite_rule: bool = True) -> list[str]:

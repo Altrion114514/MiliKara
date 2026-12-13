@@ -66,6 +66,8 @@ export interface Line {
   countdown?: boolean | null;
   /** 不参与分离: the original sound over this line is kept in the instrumental (its vocal is not removed) */
   keep_vocal?: boolean;
+  /** the line this one was imported from in another project (see Project.lyrics_link) */
+  linked_from?: string | null;
 }
 
 export interface SingerSpan { start: number; end: number; singers: number[] }
@@ -118,6 +120,22 @@ export interface LyricsDoc {
   embedded_offset_raw: string | null;
   embedded_shift_ms: number;
   embedded_offset_note: string;
+}
+
+/** The song's lyrics came from another project and stay in sync with it (view.lyrics_link). */
+export interface LyricsLink {
+  project_id: string;
+  name: string;
+  /** sync again by itself when the source project's lyrics change */
+  auto: boolean;
+  synced_at: string;
+  /** the source's line / reading / translation counts at the last sync */
+  lines: number; readings: number; translations: number;
+  /** the source project was deleted: the lyrics stay here, nothing can be synced */
+  missing?: boolean;
+  /** the source changed since the last sync */
+  stale: boolean;
+  source_lines?: number;
 }
 
 export interface CalibrationCheck { line_id: string; marked_ms: number; residual_ms: number }
@@ -359,6 +377,8 @@ export interface Project {
   updated: string;
   mode: Mode;
   lyrics: LyricsDoc;
+  /** the lyrics came from another project and stay in sync with it */
+  lyrics_link?: LyricsLink | null;
   sources: { id: string; origin: string; kind: string; filename: string | null; url: string | null; platform_song_id?: string | null; created: string }[];
   calibration: Calibration;
   ai_roundtrips: AiRoundtrip[];
@@ -405,6 +425,8 @@ export interface ProjectView {
     cover?: boolean;
     /** lines starting with singer names ("A：…"), which the 演唱者 page can assign and take out */
     singer_markers?: number;
+    /** this project's lyrics come from another project (null / absent: they are its own) */
+    lyrics_link?: LyricsLink | null;
   };
   [extra: string]: any;
 }

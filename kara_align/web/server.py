@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 
 from .. import __version__
 from .. import service as S
-from ..models import LineKind, SourceOrigin
+from ..models import LineKind, Project, SourceOrigin
 from ..project.jobs import Job, JobManager, progress_setter
 from ..project.store import ProjectError
 
@@ -71,6 +71,15 @@ class LinkBody(BaseModel):
 class SongBody(BaseModel):
     platform: str
     song_id: str
+
+
+class LyricsFromProjectBody(BaseModel):
+    source_id: str
+    auto: Optional[bool] = None
+
+
+class LyricsLinkBody(BaseModel):
+    auto: bool
 
 
 class LinePatch(BaseModel):
@@ -332,8 +341,20 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     def view(h: S.ProjectHandle, **extra: Any) -> dict:
         v = S.project_view(h)
+        link = h.project.lyrics_link
+        # a deleted source project leaves the lyrics here (they are ordinary lines again)
+        v["view"]["lyrics_link"] = S.lyrics_link_view(h, source_project(link) if link is not None else None)
         v.update(extra)
         return v
+
+    def source_project(link: Optional[S.LyricsLink]) -> Optional[Project]:
+        """The project a lyrics link points at; None when it no longer exists."""
+        if link is None:
+            return None
+        try:
+            return ws.get(link.project_id).project
+        except ProjectError:
+            return None
 
     # detailed-mode jobs that change the project (readings, stems, results); burns, exports and the
     # offset suggestion only read it
@@ -870,6 +891,44 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             return S.parse_from_song(handle(pid), body.platform, body.song_id)
         except FetchError as e:
             raise HTTPException(400, str(e)) from e
+
+    # ------------------------------------------------------------------ lyrics shared with a project
+
+    @app.post("/api/projects/{pid}/lyrics/from-project")
+    def lyrics_from_project(pid: str, body: LyricsFromProjectBody):
+        """Use another project's lyrics here (text, 读音与发音单元, 翻译, 音译, settings …) and keep in sync."""
+        h = handle(pid)
+        src = handle(body.source_id)
+        report = guard(S.import_lyrics_from_project, h, src.project, auto=True if body.auto is None else body.auto)
+        return view(h, report={**report, "changed": True})
+
+    @app.post("/api/projects/{pid}/lyrics/sync")
+    def lyrics_sync(pid: str):
+        """Pull the source project's lyrics again when they changed since the last sync."""
+        h = handle(pid)
+        link = h.project.lyrics_link
+        if link is None:
+            raise HTTPException(400, "这个项目还没有关联其他项目的歌词")
+        src = source_project(link)
+        if src is None:
+            return view(h, report={"changed": False, "missing": True})
+        revision = S.link_revision(src.lyrics)
+        if revision == link.revision:
+            return view(h, report={"changed": False})
+        report = guard(S.import_lyrics_from_project, h, src, auto=link.auto)
+        return view(h, report={**report, "changed": True})
+
+    @app.patch("/api/projects/{pid}/lyrics/link")
+    def lyrics_link_auto(pid: str, body: LyricsLinkBody):
+        h = handle(pid)
+        guard(S.set_lyrics_link_auto, h, body.auto)
+        return view(h)
+
+    @app.delete("/api/projects/{pid}/lyrics/link")
+    def lyrics_unlink(pid: str):
+        h = handle(pid)
+        guard(S.unlink_lyrics, h)
+        return view(h)
 
     # ------------------------------------------------------------------ lines / readings
 

@@ -7,6 +7,7 @@ import { Button, Callout, PageHeader } from '@/components/ui';
 import { AudioCard } from './input/AudioCard';
 import { LinesTable } from './input/LinesTable';
 import { LyricsInputCard } from './input/LyricsInputCard';
+import { LyricsLinkCard } from './input/LyricsLinkCard';
 import { PairingCard } from './input/PairingCard';
 import { INTRO } from '@/lib/guide';
 
@@ -32,6 +33,7 @@ export function InputPage() {
       <div className="space-y-6">
         <AudioCard />
         <LyricsInputCard onExtraTracks={setExtraTracks} />
+        <LyricsLinkCard />
         <PairingCard extraTracks={extraTracks} />
         {markers > 0 && (
           <Callout tone="info" title={`有 ${markers} 行歌词开头写着演唱者（如「A：」）`}

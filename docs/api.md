@@ -4,7 +4,7 @@ Served by `milikara serve` (FastAPI, default `http://127.0.0.1:8765`). All JSON 
 Times are integer ms on the original audio timeline, intervals `[start_ms, end_ms)`.
 Errors: HTTP 4xx/5xx with `{"detail": "<human readable message>"}` (pydantic body validation errors are FastAPI's 422 list).
 
-`Project`, `LyricsDoc`, `Line`, `Segment`, `Unit`, `Calibration`, `AudioAsset`, `VideoAsset`,
+`Project`, `LyricsDoc`, `Line`, `Segment`, `Unit`, `LyricsLink`, `Calibration`, `AudioAsset`, `VideoAsset`,
 `AlignmentResult`, `UnitTiming`, `Issue`, `Candidate`, `MixSettings`, `KaraokeStyle`, `AiRoundtrip` are the
 pydantic models in `kara_align/models.py`, serialized as-is. `AppSettings` / `TaskStyleOptions` are in
 `kara_align/settings.py`, `PipelineTask` in `kara_align/pipeline.py`.
@@ -127,8 +127,9 @@ they are gone (the UI shows an operation that was running as failed: the local s
 - `ResultSummary` = `{id, created, mode, stale, stale_reason, coverage, parent_result_id, n_units, n_failed, n_issues, n_manual, audio_role, backend}`.
 - `audio.*.outdated`: a vocals / instrumental stem separated from an original that has since been replaced; such stems are
   not `available` (not used for alignment, listening, mixes or reduced-vocal videos) until separated again.
-- Some endpoints add fields to the `ProjectView`: `messages` (lyrics/apply), `report` (readings/prepare),
-  `summary` (ai/apply), `result_id` (results/import), `paired` (lyrics/fetch-translation).
+- Some endpoints add fields to the `ProjectView`: `messages` (lyrics/apply), `report` (readings/prepare,
+  lyrics/from-project, lyrics/sync), `summary` (ai/apply), `result_id` (results/import), `paired`
+  (lyrics/fetch-translation). `view.lyrics_link` is always present (`null` when the lyrics are this project's own).
 
 Result staleness is recomputed on every read: results whose input snapshot no longer matches the current
 lyrics text / readings / voices, unit flags, segment languages, anchor tolerances, end marks (`stats.detail_revision`) /
@@ -150,6 +151,10 @@ Content hashes (`sha256`) must be 64 lowercase hex characters.
 | POST | `/api/lyrics/link` | `{text}` (URL / share text / short link / `netease:123` / `qq:mid`) | `{kind: "song", song: FetchedSong}` or `{kind: "collection", platform, title, songs: [{platform, song_id, title, artists, album, duration_ms}]}` |
 | POST | `/api/lyrics/song` | `{platform, song_id}` | `{kind: "song", song: FetchedSong}` |
 | POST | `/api/projects/{pid}/lyrics/from-song` | `{platform, song_id}` | `LyricsPreview` (original track; translation/romanization offered as `extra_tracks`; plus `song` without `tracks`) |
+| POST | `/api/projects/{pid}/lyrics/from-project` | `{source_id, auto?}` | `ProjectView` + `report`: another project's lyrics are copied here (text, `kind`, `sing`, 读音与发音单元, translation, romanization, `voice`, `singers`, `singer_spans`, `countdown`, `keep_vocal`, language, LRC offset) and the project is linked to it; its own line times / anchors stay. `report` = `{changed, added, updated, kept_local, lines, sung, harmony, readings, translations, messages: [str]}` |
+| POST | `/api/projects/{pid}/lyrics/sync` | – | `ProjectView` + `report`: re-import when the source's lyrics changed since the last sync (`{changed: false}` when up to date, `{changed: false, missing: true}` when the source project was deleted); 400 when the project has no link |
+| PATCH | `/api/projects/{pid}/lyrics/link` | `{auto: bool}` | `ProjectView`: sync by itself when the source changes (kept in `Project.lyrics_link.auto`) |
+| DELETE | `/api/projects/{pid}/lyrics/link` | – | `ProjectView`: stop syncing; the lyrics already here stay (their `linked_from` is cleared) |
 
 `lyrics/parse` also accepts `prepared.json` (lyrics with readings). For project / alignment / reading-patch JSON it returns an `error` plus `route` naming where that file belongs.
 
@@ -159,6 +164,13 @@ Content hashes (`sha256`) must be 64 lowercase hex characters.
 Applying other lyrics un-confirms the LRC calibration (unless every timed line and `[offset]` is unchanged); the reference
 mark and check marks stay only on lines with the same text and time, and a shift that belonged to other lyrics is reset
 to 0 with a message (undo: `calibration/undo`). QQ Music's `//` placeholder lines never become translations.
+
+`lyrics/from-project` is the same idea as `lyrics/apply`, but the source is another project of the same workspace (the
+same song, another audio / video). Lines are matched by the source line id they came from (`Line.linked_from`), then by
+position + identical text, so re-syncing keeps this project's line ids, times and anchors; lines added here stay at the
+end. `ProjectView.view.lyrics_link` = `{project_id, name, auto, synced_at, lines, readings, translations, missing, stale,
+source_lines?}` (`stale`: the source changed since the last sync, `missing`: the source project is gone). The link is
+also in the project file (`Project.lyrics_link`), so it survives a restart.
 
 ## Lines and readings
 

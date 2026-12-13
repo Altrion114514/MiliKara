@@ -222,6 +222,9 @@ class Line(_Base):
     # 不参与分离: keep the original sound over this line in the instrumental, so the vocal the
     # separation model removed there stays in the accompaniment (output only; never affects alignment)
     keep_vocal: bool = False
+    # the id of the line in the project this one was imported from (Project.lyrics_link): a re-sync
+    # matches by it, so lines inserted or reordered in the source still land in the same line here
+    linked_from: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1207,6 +1210,23 @@ class KaraokeStyle(_KaraokeBase):
         return data
 
 
+class LyricsLink(_Base):
+    """This project's lyrics come from another project (the same song, another arrangement).
+
+    Everything that is shared is copied: the lines' text / kind / 读音与发音单元 / 翻译 / 音译 / 声部 /
+    演唱者 / 对齐开关 / 倒计时 / 不参与分离, plus the lyrics language and the LRC offset.  Times
+    (``imported_*_ms``, anchors) stay this project's own, because the audio is the project's."""
+
+    project_id: str
+    name: str = ""  # the source project's name, for showing it without opening it
+    revision: str = ""  # LyricsLink revision of the source at the last sync (see service.link_revision)
+    synced_at: str = Field(default_factory=utcnow)
+    auto: bool = True  # sync again when the source's lyrics change
+    lines: int = 0  # source line count at the last sync
+    readings: int = 0  # lines with readings at the last sync
+    translations: int = 0  # lines with a translation at the last sync
+
+
 class Project(_Base):
     format: str = FMT_PROJECT
     version: int = SCHEMA_VERSION
@@ -1216,6 +1236,8 @@ class Project(_Base):
     updated: str = Field(default_factory=utcnow)
     mode: AlignMode = "plain"
     lyrics: LyricsDoc = Field(default_factory=LyricsDoc)
+    # this project's lyrics came from another project and stay in sync with it (a shared song)
+    lyrics_link: Optional[LyricsLink] = None
     sources: list[SourceSnapshot] = Field(default_factory=list)
     calibration: Calibration = Field(default_factory=Calibration)
     ai_roundtrips: list[AiRoundtrip] = Field(default_factory=list)
