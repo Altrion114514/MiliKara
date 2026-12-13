@@ -11,8 +11,8 @@ import { LyricsLinkCard } from './LyricsLinkCard';
 function withLink(link: Partial<LyricsLink> | null): ProjectView {
   const pv = fixturePV();
   pv.view.lyrics_link = link === null ? null : {
-    project_id: 'src', name: '原版', auto: true, synced_at: '2026-12-13T12:00:00+00:00',
-    lines: 4, readings: 4, translations: 0, missing: false, stale: false, ...link,
+    project_id: 'src', name: '原版', auto: true, with_times: true, synced_at: '2026-12-13T12:00:00+00:00',
+    lines: 4, readings: 4, translations: 0, timed: 4, missing: false, stale: false, ...link,
   };
   seedStore('input', pv);
   return pv;
@@ -23,8 +23,8 @@ describe('LyricsLinkCard', () => {
     const before = withLink(null);
     const after = structuredClone(before);
     after.view.lyrics_link = {
-      project_id: 'src', name: '原版', auto: true, synced_at: 'now', lines: 4, readings: 4,
-      translations: 1, missing: false, stale: false,
+      project_id: 'src', name: '原版', auto: true, with_times: true, synced_at: 'now', lines: 4, readings: 4,
+      translations: 1, timed: 4, missing: false, stale: false,
     };
     after.report = { changed: true, added: 0, updated: 4, kept_local: 0, lines: 4, readings: 4, messages: [] };
     const list = [
@@ -68,6 +68,40 @@ describe('LyricsLinkCard', () => {
     expect(await screen.findByText('待同步')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '立即同步' })).toBeEnabled();
     expect(api.find('POST', '/api/projects/proj/lyrics/sync')).toHaveLength(0);
+  });
+
+  it('turns the shared timeline off without a sync', async () => {
+    const before = withLink({});
+    const after = structuredClone(before);
+    after.view.lyrics_link = { ...before.view.lyrics_link!, with_times: false };
+    const api = mockApi({
+      'GET /api/projects': () => [],
+      'PATCH /api/projects/proj/lyrics/link': () => after,
+    });
+    renderUI(<LyricsLinkCard />);
+
+    await userEvent.click(screen.getByRole('switch', { name: '同步行时间与锚点' }));
+    await waitFor(() => expect(api.find('PATCH', '/api/projects/proj/lyrics/link')).toHaveLength(1));
+    expect(api.find('PATCH', '/api/projects/proj/lyrics/link')[0].body).toEqual({ with_times: false });
+    expect(api.find('POST', '/api/projects/proj/lyrics/sync')).toHaveLength(0);
+    expect(await screen.findByRole('switch', { name: '同步行时间与锚点' })).not.toBeChecked();
+  });
+
+  it('pulls the times in when the shared timeline is switched back on', async () => {
+    const before = withLink({ with_times: false });
+    const after = structuredClone(before);
+    after.view.lyrics_link = { ...before.view.lyrics_link!, with_times: true };
+    after.report = { changed: true, added: 0, updated: 4, kept_local: 0, lines: 4, readings: 4, timed: 4, messages: [] };
+    const api = mockApi({
+      'GET /api/projects': () => [],
+      'PATCH /api/projects/proj/lyrics/link': () => after,
+      'POST /api/projects/proj/lyrics/sync': () => after,
+    });
+    renderUI(<LyricsLinkCard />);
+
+    await userEvent.click(screen.getByRole('switch', { name: '同步行时间与锚点' }));
+    await waitFor(() => expect(api.find('POST', '/api/projects/proj/lyrics/sync')).toHaveLength(1));
+    expect(api.find('PATCH', '/api/projects/proj/lyrics/link')[0].body).toEqual({ with_times: true });
   });
 
   it('toggles auto-sync and unlinks', async () => {

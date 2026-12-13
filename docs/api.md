@@ -151,9 +151,9 @@ Content hashes (`sha256`) must be 64 lowercase hex characters.
 | POST | `/api/lyrics/link` | `{text}` (URL / share text / short link / `netease:123` / `qq:mid`) | `{kind: "song", song: FetchedSong}` or `{kind: "collection", platform, title, songs: [{platform, song_id, title, artists, album, duration_ms}]}` |
 | POST | `/api/lyrics/song` | `{platform, song_id}` | `{kind: "song", song: FetchedSong}` |
 | POST | `/api/projects/{pid}/lyrics/from-song` | `{platform, song_id}` | `LyricsPreview` (original track; translation/romanization offered as `extra_tracks`; plus `song` without `tracks`) |
-| POST | `/api/projects/{pid}/lyrics/from-project` | `{source_id, auto?}` | `ProjectView` + `report`: another project's lyrics are copied here (text, `kind`, `sing`, 读音与发音单元, translation, romanization, `voice`, `singers`, `singer_spans`, `countdown`, `keep_vocal`, language, LRC offset) and the project is linked to it; its own line times / anchors stay. `report` = `{changed, added, updated, kept_local, lines, sung, harmony, readings, translations, messages: [str]}` |
+| POST | `/api/projects/{pid}/lyrics/from-project` | `{source_id, auto?, with_times?}` | `ProjectView` + `report`: another project's lyrics are copied here (text, `kind`, `sing`, 读音与发音单元, translation, romanization, `voice`, `singers`, `singer_spans`, `countdown`, `keep_vocal`, language, LRC offset, and by default also the line times / anchors and the source's measured `calibration.user_shift_ms`) and the project is linked to it. `report` = `{changed, added, updated, kept_local, lines, sung, harmony, readings, translations, timed, messages: [str]}` |
 | POST | `/api/projects/{pid}/lyrics/sync` | – | `ProjectView` + `report`: re-import when the source's lyrics changed since the last sync (`{changed: false}` when up to date, `{changed: false, missing: true}` when the source project was deleted); 400 when the project has no link |
-| PATCH | `/api/projects/{pid}/lyrics/link` | `{auto: bool}` | `ProjectView`: sync by itself when the source changes (kept in `Project.lyrics_link.auto`) |
+| PATCH | `/api/projects/{pid}/lyrics/link` | `{auto?, with_times?}` | `ProjectView`: `auto` = sync by itself when the source changes; `with_times` = the source's line times / anchors (and offset) are shared too (kept in `Project.lyrics_link`) |
 | DELETE | `/api/projects/{pid}/lyrics/link` | – | `ProjectView`: stop syncing; the lyrics already here stay (their `linked_from` is cleared) |
 
 `lyrics/parse` also accepts `prepared.json` (lyrics with readings). For project / alignment / reading-patch JSON it returns an `error` plus `route` naming where that file belongs.
@@ -166,11 +166,13 @@ mark and check marks stay only on lines with the same text and time, and a shift
 to 0 with a message (undo: `calibration/undo`). QQ Music's `//` placeholder lines never become translations.
 
 `lyrics/from-project` is the same idea as `lyrics/apply`, but the source is another project of the same workspace (the
-same song, another audio / video). Lines are matched by the source line id they came from (`Line.linked_from`), then by
-position + identical text, so re-syncing keeps this project's line ids, times and anchors; lines added here stay at the
-end. `ProjectView.view.lyrics_link` = `{project_id, name, auto, synced_at, lines, readings, translations, missing, stale,
-source_lines?}` (`stale`: the source changed since the last sync, `missing`: the source project is gone). The link is
-also in the project file (`Project.lyrics_link`), so it survives a restart.
+same song, the same timeline). Lines are matched by the source line id they came from (`Line.linked_from`), then by
+position + identical text, so re-syncing keeps this project's line ids and keeps its own lines at the end. Line times,
+anchors and the source's measured offset come along while `view.lyrics_link.with_times` is true (a source without any
+time never wipes the times here; an empty source translation never erases one this project has for the same line).
+`ProjectView.view.lyrics_link` = `{project_id, name, auto, with_times, synced_at, lines, readings, translations, timed,
+missing, stale, source_lines?, source_timed?}` (`stale`: the source changed since the last sync, `missing`: the source
+project is gone). The link is also in the project file (`Project.lyrics_link`), so it survives a restart.
 
 ## Lines and readings
 

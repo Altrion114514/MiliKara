@@ -1222,9 +1222,13 @@ class LyricsLink(_Base):
     revision: str = ""  # LyricsLink revision of the source at the last sync (see service.link_revision)
     synced_at: str = Field(default_factory=utcnow)
     auto: bool = True  # sync again when the source's lyrics change
+    # the line times (imported_*_ms) and anchors come along too: the same song on the same timeline.
+    # False = this project timed its own audio; only the words / readings / settings are shared.
+    with_times: bool = True
     lines: int = 0  # source line count at the last sync
     readings: int = 0  # lines with readings at the last sync
     translations: int = 0  # lines with a translation at the last sync
+    timed: int = 0  # lines with a time at the last sync
 
 
 class Project(_Base):

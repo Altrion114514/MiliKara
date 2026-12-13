@@ -76,10 +76,12 @@ class SongBody(BaseModel):
 class LyricsFromProjectBody(BaseModel):
     source_id: str
     auto: Optional[bool] = None
+    with_times: Optional[bool] = None
 
 
 class LyricsLinkBody(BaseModel):
-    auto: bool
+    auto: Optional[bool] = None
+    with_times: Optional[bool] = None
 
 
 class LinePatch(BaseModel):
@@ -896,10 +898,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @app.post("/api/projects/{pid}/lyrics/from-project")
     def lyrics_from_project(pid: str, body: LyricsFromProjectBody):
-        """Use another project's lyrics here (text, 读音与发音单元, 翻译, 音译, settings …) and keep in sync."""
+        """Use another project's lyrics here (text, 读音与发音单元, 翻译, settings …) and keep in sync."""
         h = handle(pid)
         src = handle(body.source_id)
-        report = guard(S.import_lyrics_from_project, h, src.project, auto=True if body.auto is None else body.auto)
+        report = guard(S.import_lyrics_from_project, h, src.project,
+                       auto=True if body.auto is None else body.auto,
+                       with_times=True if body.with_times is None else body.with_times)
         return view(h, report={**report, "changed": True})
 
     @app.post("/api/projects/{pid}/lyrics/sync")
@@ -912,16 +916,16 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         src = source_project(link)
         if src is None:
             return view(h, report={"changed": False, "missing": True})
-        revision = S.link_revision(src.lyrics)
+        revision = S.link_revision(src.lyrics, link.with_times)
         if revision == link.revision:
             return view(h, report={"changed": False})
-        report = guard(S.import_lyrics_from_project, h, src, auto=link.auto)
+        report = guard(S.import_lyrics_from_project, h, src, auto=link.auto, with_times=link.with_times)
         return view(h, report={**report, "changed": True})
 
     @app.patch("/api/projects/{pid}/lyrics/link")
     def lyrics_link_auto(pid: str, body: LyricsLinkBody):
         h = handle(pid)
-        guard(S.set_lyrics_link_auto, h, body.auto)
+        guard(S.set_lyrics_link, h, auto=body.auto, with_times=body.with_times)
         return view(h)
 
     @app.delete("/api/projects/{pid}/lyrics/link")

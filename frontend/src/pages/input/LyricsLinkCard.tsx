@@ -73,6 +73,13 @@ export function LyricsLinkCard() {
     setPV(await api.patch<ProjectView>(ppath('/lyrics/link'), { auto }));
   }, '设置失败');
 
+  const setWithTimes = (withTimes: boolean) => run(async () => {
+    const pv = await api.patch<ProjectView>(ppath('/lyrics/link'), { with_times: withTimes });
+    setPV(pv);
+    if (withTimes) await doSync(true);
+    else toast('ok', '行时间与锚点留在本项目', '之后的同步只更新文字、读音与设置');
+  }, '设置失败');
+
   const unlink = () => run(async () => {
     setPV(await api.del<ProjectView>(ppath('/lyrics/link')));
     toast('ok', '已解除关联', '歌词留在当前项目里，成为它自己的歌词');
@@ -84,7 +91,7 @@ export function LyricsLinkCard() {
         title="共享歌词"
         icon={<Share2 className="size-4" />}
         help={<HelpButton k="input.lyricsLink" />}
-        description="同一首歌的另一个版本可以从这个项目导入歌词：正文、类型、对齐开关、声部、演唱者、翻译、音译，以及读音与发音单元、歌词语言和 LRC 偏移都会跟着同步；行时间与锚点仍属于本项目。"
+        description="同一首歌的另一个版本（同一份时间轴）可以从这个项目导入歌词并保持同步：正文、类型、对齐开关、声部、演唱者、翻译、音译，以及读音与发音单元、行时间与锚点、歌词语言和整体偏移。"
         actions={link && !link.missing ? <Badge tone={link.stale ? 'warn' : 'accent'} dot>{link.stale ? '待同步' : '已同步'}</Badge> : undefined}
       />
       <CardBody>
@@ -95,7 +102,7 @@ export function LyricsLinkCard() {
               <span className="whitespace-nowrap text-[13px] font-medium">{link.name || link.project_id}</span>
               {link.missing
                 ? <Badge tone="warn">来源项目已删除</Badge>
-                : <Badge tone="neutral">{link.lines} 行 · 读音 {link.readings} · 翻译 {link.translations}</Badge>}
+                : <Badge tone="neutral">{link.lines} 行 · 读音 {link.readings} · 翻译 {link.translations}{link.timed ? ` · 时间 ${link.timed}` : ''}</Badge>}
               <span className="ml-auto whitespace-nowrap text-xs text-subtle">上次同步 {fmtRelative(link.synced_at)}</span>
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -104,13 +111,17 @@ export function LyricsLinkCard() {
                 立即同步
               </Button>
               <Switch checked={link.auto} onChange={setAuto} label="源项目改动时自动同步" disabled={link.missing} />
+              <Switch checked={link.with_times} onChange={setWithTimes} label="同步行时间与锚点" disabled={link.missing} />
               <ConfirmButton size="sm" variant="ghost" className="ml-auto text-muted" question="解除关联？" confirmLabel="解除"
                 onConfirm={() => void unlink()} icon={<Unlink className="size-3.5" />}>
                 解除关联
               </ConfirmButton>
             </div>
             <p className="text-xs text-subtle">
-              同步按行匹配：来源里新增、删除、修改的行会同步过来，本项目自己加的行保留在末尾；行时间不会变，所以已对齐的结果只在歌词内容真的变化时才标记过期。
+              同步按行匹配：来源里新增、删除、修改的行会同步过来，本项目自己加的行保留在末尾。
+              {link.with_times
+                ? '行时间、锚点与整体偏移也来自来源项目（来源没有时间的项目不会清空本项目的时间）；已对齐的结果会按歌词内容的变化标记过期。'
+                : '行时间与锚点属于本项目，只同步文字、读音与设置。'}
             </p>
           </div>
         ) : (
@@ -138,7 +149,7 @@ export function LyricsLinkCard() {
               )}
             </div>
             {project.lyrics.lines.length > 0 && (
-              <p className="text-xs text-subtle">当前歌词会被来源项目的歌词替换（文字、读音、翻译与设置）；行时间只在文字相同的行上保留。</p>
+              <p className="text-xs text-subtle">当前歌词会被来源项目的歌词替换（文字、读音、翻译、设置与行时间）；来源没有行时间时保留本项目的时间。</p>
             )}
           </div>
         )}

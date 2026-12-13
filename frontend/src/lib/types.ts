@@ -128,14 +128,16 @@ export interface LyricsLink {
   name: string;
   /** sync again by itself when the source project's lyrics change */
   auto: boolean;
+  /** the line times (and anchors, and the LRC offset measured for them) come along too */
+  with_times: boolean;
   synced_at: string;
-  /** the source's line / reading / translation counts at the last sync */
-  lines: number; readings: number; translations: number;
+  /** the source's line / reading / translation / timed counts at the last sync */
+  lines: number; readings: number; translations: number; timed: number;
   /** the source project was deleted: the lyrics stay here, nothing can be synced */
   missing?: boolean;
   /** the source changed since the last sync */
   stale: boolean;
-  source_lines?: number;
+  source_lines?: number; source_timed?: number;
 }
 
 export interface CalibrationCheck { line_id: string; marked_ms: number; residual_ms: number }

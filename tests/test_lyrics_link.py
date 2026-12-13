@@ -54,7 +54,7 @@ def test_import_copies_readings_translation_and_settings(tmp_path):
     assert [u.reading for u in first.segments[0].units] == ["き", "み", "の", "こ", "え"]
     assert first.translation == "你的声音" and first.singers == [1] and first.countdown is True
     assert p.lyrics.lines[1].kind == "harmony" and p.lyrics.lines[1].keep_vocal is True
-    # the project's own times stay attached to the same lines
+    # a source without times does not wipe the times this project has
     assert [ln.imported_start_ms for ln in p.lyrics.lines] == [1000, 2000, 3000]
     assert p.lyrics.embedded_shift_ms == -50
     # and the link remembers where the lyrics came from
@@ -63,6 +63,60 @@ def test_import_copies_readings_translation_and_settings(tmp_path):
     assert S.lyrics_link_view(dst, src.project)["stale"] is False
     # reopened from disk the link is still there
     assert ws.get(dst.project.id).project.lyrics_link.project_id == src.project.id
+
+
+def test_import_shares_the_timeline(tmp_path):
+    """Times, anchors and the measured offset come along when the source has them."""
+    ws = S.Workspace(tmp_path / "projects")
+    src, dst = _source(ws), _target(ws)
+    for i, ln in enumerate(src.project.lyrics.lines):
+        ln.imported_start_ms = 5000 + 1000 * i
+    src.project.lyrics.lines[1].imported_end_ms = 7000
+    src.project.calibration.user_shift_ms = 7190
+    src.save()
+
+    S.import_lyrics_from_project(dst, src.project)
+    p = dst.project
+    assert [ln.imported_start_ms for ln in p.lyrics.lines] == [5000, 6000, 7000]
+    assert p.lyrics.lines[1].imported_end_ms == 7000
+    assert p.calibration.user_shift_ms == 7190 and p.calibration.confirmed is False
+    assert p.lyrics_link.timed == 3 and p.lyrics_link.with_times is True
+
+
+def test_timeline_can_be_left_to_this_project(tmp_path):
+    ws = S.Workspace(tmp_path / "projects")
+    src, dst = _source(ws), _target(ws)
+    for i, ln in enumerate(src.project.lyrics.lines):
+        ln.imported_start_ms = 5000 + 1000 * i
+    src.project.calibration.user_shift_ms = 7190
+    src.save()
+
+    S.import_lyrics_from_project(dst, src.project, with_times=False)
+    p = dst.project
+    assert [ln.imported_start_ms for ln in p.lyrics.lines] == [1000, 2000, 3000]
+    assert p.calibration.user_shift_ms == 0
+    assert p.lyrics_link.with_times is False
+    # the readings still came
+    assert p.lyrics.lines[0].segments[0].units
+    # turning it on later shares the times on the next sync
+    S.set_lyrics_link(dst, with_times=True)
+    report = S.import_lyrics_from_project(dst, src.project, with_times=True)
+    assert report["updated"] == 3
+    assert [ln.imported_start_ms for ln in dst.project.lyrics.lines] == [5000, 6000, 7000]
+
+
+def test_a_local_translation_is_not_erased_by_an_empty_one(tmp_path):
+    ws = S.Workspace(tmp_path / "projects")
+    src, dst = _source(ws), _target(ws)
+    S.import_lyrics_from_project(dst, src.project)
+    dst.project.lyrics.lines[2].translation = "自己在本地配的翻译"
+    dst.save()
+
+    src.project.lyrics.lines[0].translation = "改过的翻译"
+    src.save()
+    S.import_lyrics_from_project(dst, src.project)
+    assert dst.project.lyrics.lines[0].translation == "改过的翻译"
+    assert dst.project.lyrics.lines[2].translation == "自己在本地配的翻译"
 
 
 def test_resync_after_the_source_changed(tmp_path):

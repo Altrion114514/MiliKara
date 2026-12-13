@@ -604,18 +604,25 @@ def _calibration_for_new_lyrics(p: Project, old: LyricsDoc) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def link_revision(doc: LyricsDoc) -> str:
-    """Identity of everything a project-to-project lyrics sync copies (never the times)."""
-    return stable_hash([
+def link_revision(doc: LyricsDoc, with_times: bool = True) -> str:
+    """Identity of everything a project-to-project lyrics sync copies (times only when shared)."""
+    lines = [
+        (ln.id, ln.text, ln.kind, ln.sing,
+         [s.model_dump(mode="json") for s in ln.segments],
+         ln.translation, ln.romanization, ln.voice, ln.singers,
+         [sp.model_dump(mode="json") for sp in ln.singer_spans],
+         ln.countdown, ln.keep_vocal, ln.confirmed)
+        for ln in doc.lines
+    ]
+    data: list = [
         doc.language, doc.meta.model_dump(mode="json"), doc.embedded_offset_raw,
-        doc.embedded_shift_ms, doc.embedded_offset_note,
-        [(ln.id, ln.text, ln.kind, ln.sing,
-          [s.model_dump(mode="json") for s in ln.segments],
-          ln.translation, ln.romanization, ln.voice, ln.singers,
-          [sp.model_dump(mode="json") for sp in ln.singer_spans],
-          ln.countdown, ln.keep_vocal, ln.confirmed)
-         for ln in doc.lines],
-    ])
+        doc.embedded_shift_ms, doc.embedded_offset_note, lines,
+    ]
+    if with_times:
+        data.append([(ln.id, ln.imported_start_ms, ln.imported_end_ms,
+                      ln.anchor.model_dump(mode="json") if ln.anchor is not None else None)
+                     for ln in doc.lines])
+    return stable_hash(data)
 
 
 def lyrics_source_stats(doc: LyricsDoc) -> dict:
@@ -625,32 +632,46 @@ def lyrics_source_stats(doc: LyricsDoc) -> dict:
         "harmony": sum(1 for ln in doc.lines if ln.kind == "harmony"),
         "readings": sum(1 for ln in doc.lines if any(s.units for s in ln.segments)),
         "translations": sum(1 for ln in doc.lines if (ln.translation or "").strip()),
+        "timed": sum(1 for ln in doc.lines if ln.imported_start_ms is not None),
     }
 
 
-def _copy_lyric_fields(dst: Line, src: Line) -> None:
-    """Everything the sync shares; the times, anchors and provenance stay this project's own."""
+def _copy_lyric_fields(dst: Line, src: Line, *, with_times: bool) -> None:
+    """Everything the sync shares; the provenance stays this project's own.
+
+    A translation / romanization the source does not have never erases one here for the same line:
+    pairing done in this project survives a re-sync.  Times and anchors come along when shared.
+    """
+    same_text = dst.text == src.text
     dst.text = src.text
     dst.kind = src.kind
     dst.sing = src.sing
     dst.segments = [s.model_copy(deep=True) for s in src.segments]
-    dst.translation = src.translation
-    dst.romanization = src.romanization
+    if src.translation or not same_text:
+        dst.translation = src.translation
+    if src.romanization or not same_text:
+        dst.romanization = src.romanization
     dst.voice = src.voice
     dst.singers = list(src.singers)
     dst.singer_spans = [sp.model_copy(deep=True) for sp in src.singer_spans]
     dst.countdown = src.countdown
     dst.keep_vocal = src.keep_vocal
     dst.confirmed = src.confirmed
+    if with_times:
+        dst.imported_start_ms = src.imported_start_ms
+        dst.imported_end_ms = src.imported_end_ms
+        dst.anchor = src.anchor.model_copy(deep=True) if src.anchor is not None else None
 
 
-def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool = True) -> dict:
+def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool = True,
+                               with_times: bool = True) -> dict:
     """Use ``source``'s lyrics here (text, 读音与发音单元, 翻译, 音译, 声部, 演唱者, 对齐开关 …).
 
-    The project keeps its own line times and anchors, because the audio is its own.  Re-syncing is
-    safe: a line is matched by the source line id it was imported from (or by position when the
-    lyrics were not imported from a project before), so readings edited in the source reach the same
-    lines here; lines added in this project are kept at the end.
+    With ``with_times`` (the default) the line times and anchors come along too, for the same song
+    with the same timeline; without it this project keeps its own times.  Re-syncing is safe: a line
+    is matched by the source line id it was imported from (or by position when the lyrics were not
+    imported from a project before), so readings edited in the source reach the same lines here;
+    lines added in this project are kept at the end.
     """
     import hashlib
 
@@ -666,6 +687,10 @@ def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool 
         for ln in old.lines:
             if ln.linked_from:
                 by_link.setdefault(ln.linked_from, ln)
+        # times come along only when the source actually has them: a source without times must not
+        # wipe the times this project already has
+        share_times = with_times and any(ln.imported_start_ms is not None or ln.imported_end_ms is not None
+                                        or ln.anchor is not None for ln in src.lines)
         used: set[int] = set()
         lines: list[Line] = []
         added = updated = 0
@@ -683,7 +708,7 @@ def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool 
             else:
                 used.add(id(dst))
                 updated += 1
-            _copy_lyric_fields(dst, s)
+            _copy_lyric_fields(dst, s, with_times=share_times)
             dst.linked_from = s.id
             lines.append(dst)
         kept_local = [ln for ln in old.lines if not ln.linked_from and id(ln) not in used]
@@ -707,19 +732,35 @@ def import_lyrics_from_project(h: ProjectHandle, source: Project, *, auto: bool 
             p.sources.append(snap)
 
         messages = _calibration_for_new_lyrics(p, old)
-        p.lyrics_link = LyricsLink(project_id=source.id, name=source.name, revision=link_revision(src),
-                                   auto=auto, lines=stats["lines"], readings=stats["readings"],
-                                   translations=stats["translations"])
+        if share_times and source.calibration.user_shift_ms:
+            # the same timeline includes the offset that was measured for it (only when this project
+            # has not calibrated itself yet: its own measurement always wins)
+            cal = p.calibration
+            if cal.user_shift_ms == 0 and not cal.confirmed and not cal.checks:
+                from .align import calibration as C
+
+                cal.user_shift_ms = source.calibration.user_shift_ms
+                cal.confirmed = False
+                p.calibration = C.recheck(cal, p.lyrics)
+                messages.append(f"整体偏移 {source.calibration.user_shift_ms:+d} ms 也来自来源项目；请确认首音校准")
+        p.lyrics_link = LyricsLink(project_id=source.id, name=source.name,
+                                   revision=link_revision(src, with_times), auto=auto, with_times=with_times,
+                                   lines=stats["lines"], readings=stats["readings"],
+                                   translations=stats["translations"], timed=stats["timed"])
         refresh_staleness(p)
         h.save()
         return {"added": added, "updated": updated, "kept_local": len(kept_local), **stats, "messages": messages}
 
 
-def set_lyrics_link_auto(h: ProjectHandle, auto: bool) -> None:
+def set_lyrics_link(h: ProjectHandle, *, auto: Optional[bool] = None, with_times: Optional[bool] = None) -> None:
     with h.lock:
-        if h.project.lyrics_link is None:
+        link = h.project.lyrics_link
+        if link is None:
             raise ServiceError("这个项目还没有关联其他项目的歌词")
-        h.project.lyrics_link.auto = bool(auto)
+        if auto is not None:
+            link.auto = bool(auto)
+        if with_times is not None:
+            link.with_times = bool(with_times)
         h.save()
 
 
@@ -739,13 +780,14 @@ def lyrics_link_view(h: ProjectHandle, source: Optional[Project]) -> Optional[di
     link = h.project.lyrics_link
     if link is None:
         return None
-    out = {"project_id": link.project_id, "name": link.name, "auto": link.auto,
+    out = {"project_id": link.project_id, "name": link.name, "auto": link.auto, "with_times": link.with_times,
            "synced_at": link.synced_at, "lines": link.lines, "readings": link.readings,
-           "translations": link.translations, "missing": source is None, "stale": False}
+           "translations": link.translations, "timed": link.timed, "missing": source is None, "stale": False}
     if source is not None:
         out["name"] = source.name
-        out["stale"] = link_revision(source.lyrics) != link.revision
+        out["stale"] = link_revision(source.lyrics, link.with_times) != link.revision
         out["source_lines"] = len(source.lyrics.lines)
+        out["source_timed"] = sum(1 for ln in source.lyrics.lines if ln.imported_start_ms is not None)
     return out
 
 
