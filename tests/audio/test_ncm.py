@@ -77,7 +77,7 @@ def _u32(n):
 
 
 def make_ncm(audio: bytes, meta: dict | None = None, *, key_data: bytes = b"rc4-key-0123456789",
-             image: bytes = b"") -> bytes:
+             image: bytes = b"", layout: str = "classic", claimed_size: int | None = None) -> bytes:
     key_blob = _aes_ecb_encrypt(b"\x00" * 17 + key_data, _CORE_KEY)
     key_blob = bytes(b ^ 0x64 for b in key_blob)
     meta_blob = b""
@@ -87,10 +87,17 @@ def make_ncm(audio: bytes, meta: dict | None = None, *, key_data: bytes = b"rc4-
     ks = _key_stream(key_data)
     stream = (ks * (len(audio) // 256 + 2))[1:1 + len(audio)]
     body = bytes(a ^ b for a, b in zip(audio, stream))
+    size = len(image) if claimed_size is None else claimed_size
+    if layout == "single":  # newer files: one size field only
+        cover = _u32(size) + image
+    elif layout == "padded":  # older files: image padded up to the space field
+        cover = _u32(len(image) + 64) + _u32(size) + image + bytes(64)
+    else:  # classic: two equal size fields
+        cover = _u32(size) + _u32(size) + image
     return b"".join([
         b"CTENFDAM", b"\x00\x00", _u32(len(key_blob)), key_blob,
         _u32(len(meta_blob)), meta_blob, _u32(0), b"\x00" * 5,
-        _u32(len(image)), _u32(len(image)), image, body,
+        cover, body,
     ])
 
 
@@ -125,6 +132,28 @@ def test_rejects_a_file_that_is_not_ncm(tmp_path):
     src.write_bytes(b"ID3\x03\x00" + bytes(100))
     with pytest.raises(NcmError, match="文件头"):
         decrypt(src, tmp_path / "out")
+
+
+@pytest.mark.parametrize("layout", ["single", "padded"])
+def test_decrypt_cover_layout_variants(tmp_path, layout):
+    """Newer files carry one cover-size field; older ones pad the image."""
+    audio = bytes(np.random.default_rng(11).integers(0, 256, 4000, dtype=np.uint8))
+    src = tmp_path / "song.ncm"
+    src.write_bytes(make_ncm(audio, META, image=b"\xff\xd8\xff" + b"c" * 300, layout=layout))
+    result = decrypt(src, tmp_path / "out.bin")
+    assert result.path.read_bytes() == audio
+    assert (result.format, result.title) == ("mp3", "测试歌曲")
+
+
+def test_decrypt_tolerates_a_broken_cover_size(tmp_path):
+    """A wrong cover size must not hide the audio behind it."""
+    audio = b"fLaC" + bytes(np.random.default_rng(12).integers(0, 256, 4000, dtype=np.uint8))
+    src = tmp_path / "song.ncm"
+    src.write_bytes(make_ncm(audio, None, image=b"\x89PNG" + b"p" * 120,
+                             layout="single", claimed_size=1 << 24))
+    result = decrypt(src, tmp_path / "out.bin")
+    assert result.path.read_bytes() == audio
+    assert result.format == "flac"
 
 
 def test_rejects_a_truncated_file(tmp_path):

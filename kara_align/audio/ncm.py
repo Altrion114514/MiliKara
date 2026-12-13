@@ -13,6 +13,7 @@ feature adds no dependency (only ~200 bytes per file are decrypted).
 from __future__ import annotations
 
 import json
+import os
 import struct
 from base64 import b64decode
 from dataclasses import dataclass, field
@@ -220,6 +221,71 @@ def _sniff(head: bytes) -> str:
     return "bin"
 
 
+def _strict_audio(head: bytes) -> bool:
+    """A signature long enough to trust while scanning every header offset."""
+    return (
+        head.startswith(b"fLaC")
+        or head.startswith(b"OggS")
+        or head.startswith(b"ID3")
+        or (head.startswith(b"RIFF") and head[8:12] == b"WAVE")
+        or head.startswith(b"\x30\x26\xb2\x75")
+        or head[4:8] == b"ftyp"
+    )
+
+
+def _probe(f: BinaryIO, offset: int, stream: bytes) -> bytes:
+    """Decrypt the first bytes at ``offset`` as if the audio started there."""
+    f.seek(offset)
+    data = f.read(16)
+    return bytes(a ^ b for a, b in zip(data, stream[1:1 + len(data)]))
+
+
+def _audio_offset(f: BinaryIO, here: int, first: int, second: int, stream: bytes) -> int:
+    """Locate the encrypted audio stream, tolerating the cover-header variants.
+
+    NetEase writes either ``[image_space][image_size][image]`` (older files, the
+    image padded up to ``image_space``) or just ``[image_size][image]``, and a
+    partially downloaded file can carry an implausible size.  The cover itself is
+    not needed, so every plausible offset is validated by trial decryption
+    instead of trusting the size fields.
+    """
+    end = os.fstat(f.fileno()).st_size
+    remaining = max(0, end - here - 8)  # bytes after the two size fields
+    candidates: list[int] = []
+
+    def add(offset: int) -> None:
+        if here <= offset <= end - 16 and offset not in candidates:
+            candidates.append(offset)
+
+    if 0 <= second <= remaining:
+        add(here + 8 + second)               # image then audio, no padding
+    if second <= first <= remaining:
+        add(here + 8 + first)                # image padded up to image_space
+    if 0 <= first <= remaining + 4:
+        add(here + 4 + first)                # single size field
+    add(here + 8)                            # no cover, both fields present
+    add(here + 4)                            # no cover, single field
+    add(here)                                # no cover header at all
+
+    for offset in candidates:
+        if _strict_audio(_probe(f, offset, stream)):
+            return offset
+    # Weaker signatures (a bare MPEG frame sync) only when nothing strict matched.
+    for offset in candidates:
+        if _sniff(_probe(f, offset, stream)) != "bin":
+            return offset
+
+    # Shifted / damaged header: scan for the first offset that decrypts to audio.
+    for offset in range(here, min(end - 16, here + (1 << 16))):
+        if _strict_audio(_probe(f, offset, stream)):
+            return offset
+
+    for offset in (here + 8 + max(first, second), here + 4 + first):
+        if here <= offset <= end - 16:
+            return offset
+    raise NcmError("NCM 文件的封面信息损坏，找不到音频数据（文件可能不完整）")
+
+
 def decrypt(src: PathLike, dest: PathLike) -> NcmResult:
     """Decrypt the NCM at ``src`` into ``dest``; the audio bytes are unchanged."""
     src, dest = Path(src), Path(dest)
@@ -254,12 +320,10 @@ def decrypt(src: PathLike, dest: PathLike) -> NcmResult:
 
         f.seek(4, 1)  # CRC32 of the audio
         f.seek(5, 1)
-        image_space = _u32(f, "封面长度")
-        image_size = _u32(f, "封面大小")
-        if image_size:
-            _read(f, image_size, "封面")
-        if image_space > image_size:
-            f.seek(image_space - image_size, 1)
+        cover_pos = f.tell()
+        first = _u32(f, "封面长度")
+        second = _u32(f, "封面大小")
+        f.seek(_audio_offset(f, cover_pos, first, second, stream))
 
         ks = np.frombuffer(stream, dtype=np.uint8)
         tiled = np.tile(ks, _CHUNK // 256 + 2)
