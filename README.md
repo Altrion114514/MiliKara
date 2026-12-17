@@ -118,6 +118,9 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **混合注音与西文片假名音拍对齐**：
   - 支持全局 `mixed`（混合）注音模式与多选标注对象（汉字 / 数字 / 西文 / 假名，默认仅汉字 + 数字）；单字可独立切换文字（原样 / 平假名 / 片假名 / 罗马音）并支持填写「自定义字幕注音（不影响对齐）」；
   - 支持完整 Unicode 拉丁字母（含 `étoile`、`Über`、`C'est`、`rendez-vous` 等非英语西文及括号注音 `Magica(マジカ)` 折入）；仅对手动填了片假名（或手动指定假名对齐）的西文词走日语假名音拍对齐，AI/规则英文词仍保留英文拼写对齐。
+- **多下载源并发测速与国内镜像切换**（`kara_align/reading/hf_sources.py`、`asr_download.py`、`wav2vec2_ctc.py`）：支持 `auto`（官方 `huggingface.co` 与国内镜像 `hf-mirror.com` 并发测速择优）、`hf-mirror`、`huggingface`、`custom` 四种下载源模式，支持 CLI `--source` / `--custom-endpoint` 与界面切换持久化；对非官方镜像自动隔离 Hugging Face 登录 Token（`token=False`）并关闭 Xet 绕行，网络异常时快速报错并自动回退切换。
+- **离线本地模型导入与 4 层校验**（`kara_align/reading/asr.py`、`AsrModelSetupPanel.tsx`）：在设置页与听音对话框提供本地目录指引（`models/asr/<preset>/`）、一键打开模型目录、系统文件夹选择弹窗与 4 层校验（排除 GGUF / faster-whisper / `.ckpt` / `.onnx` / 压缩包、架构与预设匹配、Git LFS 指针与 `.safetensors`/`.bin` 完整性及分片校验、分词器与预处理器离线检查）；默认安全复制到 `models/asr/<preset>/`（支持可选“仅关联路径”模式），非原版 `kana-whisper` 的其他 Whisper 模型允许导入并给出黄色提示，同时具备路径穿越/外链防护、同预设并发锁（409）与重挂载任务接续。
+- **下载与取消稳定性修复**：预热 `huggingface_hub` 符号链接检测，修复 Windows 并行下载 `Qwen3-ASR` 触发 `WinError 1314` 的竞态失败；对齐模型 `wav2vec2_ctc` 命中完整本地快照时零联网直载，并补齐听音识别取消检查点、流式中断、队列取消原子性及前端“正在取消…”禁用态，消除点击“取消”后的长时卡顿。
 
 ## 改动摘要（nagi-beta-wip 分支）
 
