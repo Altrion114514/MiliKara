@@ -111,6 +111,29 @@ def test_the_run_log_endpoint_serves_the_terminal_output(tmp_path, monkeypatch):
     assert [line["text"] for line in page["lines"]] == ["23:51:00 [对齐] 完成"]
 
 
+def test_user_events_are_written_to_the_run_log(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from kara_align import diagnostics as D
+    from kara_align.web.server import create_app
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    mark = D.console.tail()["next"]
+    c = TestClient(create_app(tmp_path / "projects"))
+    r = c.post("/api/logs/events", json={"events": [
+        {"action": "点击", "label": "开始听音识别", "context": "对话框：听音自动标注读音"},
+        {"action": "选择", "label": "语音识别模型 → Qwen3-ASR", "context": ""},
+        {"action": "点击", "label": "含\n换行", "context": ""},
+        {"action": "点击", "label": "   ", "context": ""},
+    ]})
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    lines = [line["text"] for line in D.console.tail(mark)["lines"]]
+    assert any(t.endswith("[用户操作] 点击「开始听音识别」（对话框：听音自动标注读音）") for t in lines)
+    assert any(t.endswith("[用户操作] 选择「语音识别模型 → Qwen3-ASR」") for t in lines)
+    assert any(t.endswith("[用户操作] 点击「含换行」") for t in lines)
+    assert not any("「」" in t or "   「" in t for t in lines)
+
+
 def test_a_job_writes_start_stage_and_end_lines_to_the_run_log():
     import time
 

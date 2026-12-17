@@ -13,6 +13,7 @@ import { LogIndicator } from './LogPanel';
 export function Topbar() {
   const pv = useApp((s) => s.pv);
   const step = useApp((s) => s.step);
+  const auxPage = useApp((s) => s.auxPage);
   const nUndo = useApp((s) => s.undo.length);
   const nRedo = useApp((s) => s.redo.length);
   const stepLabel = STEPS.find((s) => s.id === step)?.label;
@@ -22,7 +23,9 @@ export function Topbar() {
   return (
     <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-canvas/80 px-4 backdrop-blur-md md:px-6">
       <div className="flex min-w-0 flex-1 items-center gap-2 text-sm whitespace-nowrap">
-        {pv ? (
+        {auxPage ? (
+          <span className="font-medium">{auxPage === 'tools' ? '工具箱' : '设置'}</span>
+        ) : pv ? (
           <>
             <span className="min-w-0 truncate font-medium">{pv.project.name}</span>
             <span className="hidden text-subtle md:inline">/</span>

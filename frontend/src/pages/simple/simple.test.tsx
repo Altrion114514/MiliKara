@@ -415,6 +415,10 @@ describe('simple mode shell', () => {
     expect(await screen.findByText('做一首卡拉OK')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: '设置' }));
     expect(await screen.findByRole('heading', { level: 1, name: '设置' })).toBeInTheDocument();
+    // 工具箱 is a page too (not a modal), so other tabs such as the Log stay reachable
+    await userEvent.click(screen.getByRole('button', { name: '工具箱' }));
+    expect(await screen.findByRole('heading', { level: 1, name: '工具箱' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: /详细模式/ }));
     expect(useSimple.getState().ui).toBe('pro');
     expect(localStorage.getItem('kara.ui')).toBe('pro');

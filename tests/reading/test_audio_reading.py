@@ -271,6 +271,17 @@ def test_normalize_asr_and_presets():
     assert asr.normalize_asr_to_hiragana("そおおおらーーー", "kana") == "そおおらー"
 
 
+def test_download_failure_message_explains_unreachable_hub():
+    detail = (
+        "LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub "
+        "and we cannot find the appropriate snapshot folder for the specified revision on the local disk."
+    )
+    msg = asr._download_failure_message("sbintuitions/kana-whisper", detail)
+    assert "下载 sbintuitions/kana-whisper 失败：无法连接 Hugging Face" in msg
+    assert "HTTPS_PROXY" in msg and "HF_ENDPOINT" in msg and "LocalEntryNotFoundError" in msg
+    assert asr._download_failure_message("org/m", "RuntimeError: disk full") == "下载 org/m 失败：RuntimeError: disk full"
+
+
 def test_asr_download_checks_symlink_support_before_parallel_snapshot(tmp_path, monkeypatch):
     from huggingface_hub import file_download
     from kara_align.reading import asr_download

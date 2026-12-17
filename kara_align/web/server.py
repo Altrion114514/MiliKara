@@ -71,6 +71,16 @@ class LinkBody(BaseModel):
     text: str
 
 
+class ClientEvent(BaseModel):
+    action: str = ""
+    label: str = ""
+    context: str = ""
+
+
+class ClientEventsBody(BaseModel):
+    events: list[ClientEvent] = Field(default_factory=list)
+
+
 class SongBody(BaseModel):
     platform: str
     song_id: str
@@ -288,6 +298,12 @@ class AdoptBody(BaseModel):
     candidate_id: Optional[str] = None
     line_ids: list[str] = []
     override_locked: bool = False
+
+
+class VideoDownloadBody(BaseModel):
+    url: str
+    kind: Literal["video", "audio"] = "video"
+    dir: Optional[str] = None  # where to save; empty = the default Source folder
 
 
 # ---------------------------------------------------------------------------
@@ -803,6 +819,25 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         from ..diagnostics import console
 
         return console.tail(since, max(1, min(limit, 2000)))
+
+    @app.post("/api/logs/events")
+    def log_client_events(body: ClientEventsBody):
+        """User actions (button clicks, choices) from the web UI, written into the run log."""
+        from ..diagnostics import console_line
+
+        def clean(text: str, limit: int) -> str:
+            printable = "".join(ch for ch in (text or "") if ch.isprintable())
+            return " ".join(printable.split())[:limit]
+
+        for ev in body.events[:40]:
+            action = clean(ev.action, 16) or "操作"
+            label = clean(ev.label, 80)
+            if not label:
+                continue
+            context = clean(ev.context, 80)
+            where = f"（{context}）" if context else ""
+            console_line(f"[用户操作] {action}「{label}」{where}")
+        return {"ok": True}
 
     @app.post("/api/tasks")
     async def add_task(file: UploadFile = File(...), lyrics: str = Form(""), mode: str = Form("lrc"),
@@ -1360,8 +1395,13 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
     @app.post("/api/ncm/convert")
     async def convert_ncm(file: UploadFile = File(...), format: str = Form("mp3"),
-                          bitrate: str = Form(""), sample_rate: str = Form(""), channels: str = Form("")):
-        """Decrypt a NetEase ``.ncm`` file and re-encode it (no project involved)."""
+                          bitrate: str = Form(""), sample_rate: str = Form(""), channels: str = Form(""),
+                          dir: str = Form(""), save: str = Form("")):
+        """Decrypt a NetEase ``.ncm`` file and re-encode it (no project involved).
+
+        With ``dir`` (or ``save`` for the default Source folder): the file is saved on disk and a JSON
+        summary returned; without them the file itself is the reply (the project pages need the bytes,
+        e.g. 设为原曲)."""
         from ..audio.convert import convert_audio, parse_options
         from ..audio.io import AudioError, probe_audio
         from ..audio.ncm import NcmError, decrypt
@@ -1396,8 +1436,51 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if result.bitrate_kbps:
             headers["X-Ncm-Source-Bitrate"] = str(result.bitrate_kbps)
         download = f"{_safe_filename(result.name or Path(name).stem)}.{options.format}"
+        save_dir = dir.strip()
+        if not save_dir and save.strip().lower() in ("1", "true", "yes", "on"):
+            from ..videodl import default_dir
+
+            save_dir = str(default_dir(Path(ws.root).parent))
+        if save_dir:
+            try:
+                target_dir = Path(save_dir).expanduser()
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                shutil.rmtree(td, ignore_errors=True)
+                raise HTTPException(400, f"无法创建保存文件夹：{e}") from e
+            target = target_dir / download
+            target.unlink(missing_ok=True)  # Windows rename refuses an existing target
+            shutil.move(str(dest), target)
+            shutil.rmtree(td, ignore_errors=True)
+            return JSONResponse({"filename": target.name, "path": str(target), "size": target.stat().st_size},
+                                headers=headers)
         return FileResponse(dest, media_type=options.media_type, filename=download, headers=headers,
                             background=BackgroundTask(shutil.rmtree, td, True))
+
+    @app.post("/api/video/download")
+    async def download_video(body: VideoDownloadBody):
+        """Download a video (or only its audio) with yt-dlp, for the 工具箱 dialog (no project involved).
+
+        Saved to ``body.dir`` when given, else the ``Source`` folder next to the projects folder."""
+        from ..videodl import VideoDownloadError, check_url, default_dir, download
+
+        try:
+            check_url(body.url)
+        except VideoDownloadError as e:
+            raise HTTPException(400, str(e)) from e
+        dest = Path(body.dir).expanduser() if (body.dir or "").strip() else default_dir(Path(ws.root).parent)
+        try:
+            path, _title = await run_in_threadpool(download, body.url, body.kind, dest)
+        except VideoDownloadError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"filename": path.name, "path": str(path), "size": path.stat().st_size}
+
+    @app.post("/api/browse/dir")
+    async def browse_dir():
+        """Open the OS's folder picker on this machine (a web page cannot choose a server folder).
+
+        ``path`` is null when the user cancelled or no dialog is available."""
+        return {"path": await run_in_threadpool(_pick_dir)}
 
     @app.put("/api/projects/{pid}/background")
     async def upload_background(pid: str, file: UploadFile = File(...)):
@@ -2101,6 +2184,40 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
     return app
+
+
+def _pick_dir() -> Optional[str]:
+    """The folder picked in the OS's dialog; None when cancelled or no dialog is available."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            # cancel returns "": that is the user's answer, not a failure — no fallback dialog
+            return filedialog.askdirectory(parent=root) or None
+        finally:
+            root.destroy()
+    except Exception:
+        pass  # tkinter unavailable (no display / not installed): try the PowerShell dialog below
+    import sys
+    if sys.platform == "win32":
+        try:
+            import subprocess
+
+            ps = ("Add-Type -AssemblyName System.Windows.Forms; "
+                  "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                  "if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }")
+            out = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                                 capture_output=True, text=True, timeout=300)
+            path = out.stdout.strip()
+            if path:
+                return path
+        except Exception:
+            pass
+    return None
 
 
 def _upload_name(filename: Optional[str], default: str) -> str:

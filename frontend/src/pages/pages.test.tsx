@@ -619,6 +619,20 @@ describe('interactions', () => {
     await userEvent.click(screen.getByRole('button', { name: /导出/ }));
     expect(useApp.getState().step).toBe('export');
   });
+
+  it('sidebar opens 工具箱 and 设置 as pages; a workflow step leaves them', async () => {
+    seedStore('mode');
+    serverLike();
+    renderUI(<Sidebar />);
+    await userEvent.click(screen.getByRole('button', { name: /工具箱/ }));
+    expect(useApp.getState().auxPage).toBe('tools');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '设置' }));
+    expect(useApp.getState().auxPage).toBe('settings');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: /导出/ }));
+    expect(useApp.getState().auxPage).toBeNull();
+  });
 });
 
 describe('studio dock', () => {

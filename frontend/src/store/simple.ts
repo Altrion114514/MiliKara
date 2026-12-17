@@ -7,7 +7,7 @@ import type { AiProviderInfo, AppSettings, KaraokeStyle, PipelineTask, SettingsP
 import { loadProjects, openProject, refreshProject, run, setStep, toast, useApp, type Step } from './app';
 
 export type Ui = 'simple' | 'pro';
-export type SimplePage = 'home' | 'settings';
+export type SimplePage = 'home' | 'settings' | 'tools';
 
 interface SimpleState {
   ui: Ui;

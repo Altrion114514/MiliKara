@@ -19,14 +19,15 @@ const SAMPLE_RATES: [string, string][] = [
 const CHANNELS: [string, string][] = [['original', '与原文件相同'], ['1', '单声道'], ['2', '立体声']];
 
 interface Converted {
-  blob: Blob;
+  blob: Blob | null;  // null when the server saved the file into `saveDir`
   filename: string;
+  path: string | null;
   durationMs: number | null;
   sampleRate: number | null;
   channels: number | null;
 }
 
-export function NcmConvertCard({ onUseOriginal }: { onUseOriginal?: (file: File) => void }) {
+export function NcmConvertCard({ onUseOriginal, saveDir }: { onUseOriginal?: (file: File) => void; saveDir?: string }) {
   const [file, setFile] = useState<File | null>(null);
   const [format, setFormat] = useState('mp3');
   const [bitrate, setBitrate] = useState('320');
@@ -51,16 +52,19 @@ export function NcmConvertCard({ onUseOriginal }: { onUseOriginal?: (file: File)
     if (!file) return;
     setBusy(true);
     try {
-      const r = await convertNcm(file, { format, bitrate: lossy ? bitrate : '', sampleRate, channels });
+      const r = await convertNcm(file, {
+        format, bitrate: lossy ? bitrate : '', sampleRate, channels,
+        dir: saveDir, save: saveDir !== undefined,
+      });
       setResult(r);
-      toast('ok', '转换完成', r.filename);
+      toast('ok', '转换完成', r.path ? `${r.filename} · 已保存` : r.filename);
     } finally {
       setBusy(false);
     }
   }, 'NCM 转换失败');
 
   const download = () => {
-    if (!result) return;
+    if (!result?.blob) return;
     const href = URL.createObjectURL(result.blob);
     const a = document.createElement('a');
     a.href = href;
@@ -80,7 +84,7 @@ export function NcmConvertCard({ onUseOriginal }: { onUseOriginal?: (file: File)
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-semibold">NCM 转换</div>
           <div className="mt-0.5 text-xs text-muted">
-            网易云音乐下载的 .ncm 转为常用音频{target}；转换后可下载，或直接设为原曲。
+            网易云音乐下载的 .ncm 转为常用音频{target}；{saveDir ? '转换后保存到上面设置的文件夹。' : '转换后可下载，或直接设为原曲。'}
           </div>
         </div>
       </div>
@@ -131,25 +135,28 @@ export function NcmConvertCard({ onUseOriginal }: { onUseOriginal?: (file: File)
         <div className="mt-3 rounded-lg border border-line bg-surface px-3 py-2.5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
             <span className="min-w-0 truncate font-medium" title={result.filename}>{result.filename}</span>
-            <span className="tabular text-muted">{fmtBytes(result.blob.size)}</span>
+            {result.blob && <span className="tabular text-muted">{fmtBytes(result.blob.size)}</span>}
             {result.durationMs != null && <span className="tabular text-muted">{fmtMs(result.durationMs)}</span>}
             {result.sampleRate != null && <span className="tabular text-muted">{result.sampleRate} Hz</span>}
             {result.channels != null && <span className="text-muted">{result.channels === 1 ? '单声道' : result.channels === 2 ? '立体声' : `${result.channels} 声道`}</span>}
           </div>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button size="sm" variant="secondary" icon={<Download className="size-3.5" />} onClick={download}>
-              下载
-            </Button>
-            {onUseOriginal && (
-              <Button
-                size="sm"
-                icon={<Music2 className="size-3.5" />}
-                onClick={() => onUseOriginal(new File([result.blob], result.filename, { type: result.blob.type }))}
-              >
-                设为原曲
+          {result.path && <div className="mt-1 text-xs break-all text-muted" title={result.path}>已保存到 {result.path}</div>}
+          {result.blob && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" icon={<Download className="size-3.5" />} onClick={download}>
+                下载
               </Button>
-            )}
-          </div>
+              {onUseOriginal && (
+                <Button
+                  size="sm"
+                  icon={<Music2 className="size-3.5" />}
+                  onClick={() => onUseOriginal(new File([result.blob!], result.filename, { type: result.blob!.type }))}
+                >
+                  设为原曲
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -595,6 +595,24 @@ def preset_dicts() -> list[dict[str, Any]]:
     return out
 
 
+_DOWNLOAD_NETWORK_MARKERS = (
+    "localentrynotfounderror", "connectionerror", "connecttimeout", "readtimeout",
+    "timeout", "maxretryerror", "proxyerror", "sslerror", "newconnectionerror",
+    "name or service not known", "getaddrinfo failed", "failed to resolve",
+)
+
+
+def _download_failure_message(model_id: str, detail: str) -> str:
+    low = detail.lower()
+    if any(marker in low for marker in _DOWNLOAD_NETWORK_MARKERS):
+        original = detail if len(detail) <= 240 else detail[:240] + "…"
+        return (
+            f"下载 {model_id} 失败：无法连接 Hugging Face。请检查网络或开启系统代理（如 Clash / Mihomo）后重试；"
+            f"也可以在启动 MiliKara 前设置 HTTPS_PROXY 或 HF_ENDPOINT 环境变量。原始错误：{original}"
+        )
+    return f"下载 {model_id} 失败：{detail}"
+
+
 def _dry_run_load_config_and_processor(resolved: Path, preset_name: str) -> None:
     """Lightweight offline deserialization check of config & processor (no weight loading)."""
     _, transformers = _import_ml()
@@ -1226,7 +1244,7 @@ def download_preset(
         detail = last_err or (lines[-1] if lines else f"退出码 {proc.returncode}")
         if detail.startswith("下载模型 "):
             raise RuntimeError(detail)
-        raise RuntimeError(f"下载 {preset.model_id} 失败：{detail}")
+        raise RuntimeError(_download_failure_message(preset.model_id, detail))
     snap = find_local_snapshot(preset.model_id)
     prog(1.0, "下载完成")
     return {"preset": preset.name, "downloaded": snap is not None, "local_path": str(snap) if snap else None}

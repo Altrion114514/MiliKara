@@ -103,7 +103,24 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
   <sub>任务列表：上面的任务在等你确认第一句的位置，下面的已经完成，可以下载视频</sub>
 </p>
 
-## 改动摘要（akira fork · 基于 nagi-beta-wip）
+## 改动摘要
+
+### 本次推送 · 在 akira PR #2 之后
+
+以下改动在 akira 的听音注音 PR（#2）合并之后加入 `nagi-beta-wip`：
+
+- **工具箱页面**（详细模式侧栏与极简模式导航新增「工具箱」，`frontend/src/components/ToolsPanel.tsx`）：不需要项目的小工具独立成页，Log 窗口保持可见，保存位置会记住上次选择。
+  - **视频 / 音频下载**（`kara_align/videodl.py`、`POST /api/video/download`）：粘贴链接用 yt-dlp 直接下载到保存位置（默认 `Source` 文件夹），可选下载视频（MP4）或只提取 MP3（192 kbps）；拒绝无效链接与超过 1 小时的视频，不展开播放列表，失败时清理残留的 `.part` / `.ytdl`。
+  - **NCM 转换直接保存到文件夹**（`POST /api/ncm/convert` 新增 `dir` / `save`）：工具箱里的网易云 NCM 转换后保存到所选文件夹并返回路径 / 大小，不再只能由浏览器下载；详细模式「音频与歌词」页的 NCM 卡片保持原来的下载 / 设为原曲行为。
+  - **服务器文件夹选择**（`frontend/src/components/DirInput.tsx`、`POST /api/browse/dir`）：网页无法浏览服务器目录，浏览按钮改为调用本机系统文件夹弹窗（tkinter，Windows 退回 PowerShell `FolderBrowserDialog`）；设置页的「导出目录」也改用该控件。
+- **用户操作日志**（`frontend/src/lib/userEvents.ts`、`POST /api/logs/events`）：网页上的点击、选择、勾选等操作批量写入运行日志，在 Log → 终端日志显示为 `[用户操作] 点击「…」（对话框：…）`；只记录按钮 / 选项标签和所在页面或对话框，不记录输入框文字。极简模式顶栏也显示 Log 入口。
+- **详细模式侧栏新增「工具箱」「设置」页面**（`store/app.ts` 的 `auxPage`）：两者作为独立页面从侧栏打开，点击任意工作流步骤自动返回。
+- **新分离预设 `karaoke-roformer-keepchorus`**（`kara_align/audio/separation.py`）：伴奏取「原曲 − 人声」残差而非模型输出，完整保留模型没抓走的和声 / 伴唱（原始波形，无分离伪影），代价是没抓干净的主唱也会留在伴奏里。
+- **ASR 下载失败提示更清楚**（`kara_align/reading/asr.py`）：连不上 Hugging Face 或网络超时时给出可操作的中文提示（检查网络或系统代理、设置 `HTTPS_PROXY` / `HF_ENDPOINT`），并保留原始错误。
+- **README 截图整理**：为 akira PR 与前五批改动补上 `docs/images/changelog/` 截图块（共 32 张），并整理「改动摘要」的标题层级。
+- **依赖与文档**：`yt-dlp>=2025.1` 加入运行时依赖；`docs/api.md` 补充 `/api/browse/dir`、`/api/video/download` 与 NCM 保存参数；测试覆盖用户操作日志与下载失败提示。
+
+### akira fork · 基于 nagi-beta-wip
 
 本分支在 `nagi-beta-wip` 基础上新增 **本地离线听音注音（日语 ASR + CTC 声学验证）**：
 
@@ -122,9 +139,64 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **离线本地模型导入与 4 层校验**（`kara_align/reading/asr.py`、`AsrModelSetupPanel.tsx`）：在设置页与听音对话框提供本地目录指引（`models/asr/<preset>/`）、一键打开模型目录、系统文件夹选择弹窗与 4 层校验（排除 GGUF / faster-whisper / `.ckpt` / `.onnx` / 压缩包、架构与预设匹配、Git LFS 指针与 `.safetensors`/`.bin` 完整性及分片校验、分词器与预处理器离线检查）；默认安全复制到 `models/asr/<preset>/`（支持可选“仅关联路径”模式），非原版 `kana-whisper` 的其他 Whisper 模型允许导入并给出黄色提示，同时具备路径穿越/外链防护、同预设并发锁（409）与重挂载任务接续。
 - **下载与取消稳定性修复**：预热 `huggingface_hub` 符号链接检测，修复 Windows 并行下载 `Qwen3-ASR` 触发 `WinError 1314` 的竞态失败；对齐模型 `wav2vec2_ctc` 命中完整本地快照时零联网直载，并补齐听音识别取消检查点、流式中断、队列取消原子性及前端“正在取消…”禁用态，消除点击“取消”后的长时卡顿。
 
-## 改动摘要（nagi-beta-wip 分支）
+<details>
+<summary>截图（8 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/simple-asr-settings.png" alt="设置：本地听音注音（日语 ASR）与语言・方言提示" width="560">
+  <br>
+  <sub>设置：本地听音注音（日语 ASR）与语言・方言提示</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-audio-readings-dialog.png" alt="详细模式：读音页「听音注音」对话框" width="560">
+  <br>
+  <sub>详细模式：读音页「听音注音」对话框</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-listen-dialog.png" alt="人工检查单行「听音识读音」" width="560">
+  <br>
+  <sub>人工检查单行「听音识读音」</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/simple-audio-readings-toggle.png" alt="极简模式：制作表单「听音注音」开关" width="720">
+  <br>
+  <sub>极简模式：制作表单「听音注音」开关</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/simple-task-relisten.png" alt="极简模式：已完成任务的「听音重标」" width="720">
+  <br>
+  <sub>极简模式：已完成任务的「听音重标」</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-ruby-mixed.png" alt="字幕样式：混合注音与标注对象多选" width="560">
+  <br>
+  <sub>字幕样式：混合注音与标注对象多选</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/readings-edit-dialog.png" alt="单字切换文字与自定义字幕注音" width="560">
+  <br>
+  <sub>单字切换文字与自定义字幕注音</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-page.png" alt="注音与分离页：听音注音入口" width="560">
+  <br>
+  <sub>注音与分离页：听音注音入口</sub>
+</p>
+
+</details>
+
+### nagi-beta-wip 分支
 
 本分支相对于 main 的工作进展（尚未发布的改动，详见各文件与 `docs/`）：
+
+**第一批改动：**
 
 - **无人声段拼接（消音保留器乐）**：烧录伴唱 / 降低人声视频时，前奏、间奏、尾奏等超过 8 秒没有人声的段落直接保留原曲，人声段才用消音伴奏——分离模型连同人声一起削掉的二胡、萨克斯等器乐得以保留（`kara_align/audio/splice.py`）。可按歌词自动检测，也可手动指定时间段（CLI `--splice` / `--splice-range`，API `splice` / `splice_ranges`），手动编辑器以自动检测结果为初始值。**自动检测会用人声分轨复核**：高音长音可能让对齐提前结束行、把歌声误判成间奏，人声轨仍有歌声能量的段落会被裁掉 / 跳过（不替换为原曲），并在烧录警告和"填入自动检测结果"的提示里列出（`trim_audible_gaps`，API `splice-gaps` 新增 `rejected` 字段）。
 - **视频音高曲线**：烧录视频可选叠加音高曲线和实时估算音名（如 E6）；轻量单音 F0 跟踪（YIN 差分函数，`audio/pitch.py` + `karaoke/pitch.py`），优先分析当前人声分轨，没有时回退原曲并提示可能误判。只影响视频烧录，不改预览或 ASS 导出。
@@ -136,11 +208,69 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **LRC 导入更稳健**：NetEase 式 JSON 署名行的归一化移到 `lrc.normalize_platform_lrc`，粘贴 / 上传的 LRC 同样处理；带时间的空行 / 占位行（含平台数据错误的 `undefined` / `null`）折叠为前一行演唱的结束标记，导出校准 LRC 时还原；LRC 模式下无时间的行丢弃并计数；开头与歌名相同的行识别为标题。
 - **其他**：自定义导出目录（设置 `export_dir`，导出页与 CLI 共用 `exports_dir`）；背景视频可跳过开头 0.5 秒（预览与烧录同步，不改原文件）；前端 `@` 别名改用 `fileURLToPath` 修复 Windows 路径。
 
+<details>
+<summary>截图（5 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-splice.png" alt="烧录：无人声段保留原曲" width="560">
+  <br>
+  <sub>烧录：无人声段保留原曲</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-burn-pitch.png" alt="烧录：显示音高曲线和音名" width="560">
+  <br>
+  <sub>烧录：显示音高曲线和音名</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-line-detail.png" alt="人工检查：局部重跑与一键对齐" width="560">
+  <br>
+  <sub>人工检查：局部重跑与一键对齐</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-compare-tab.png" alt="“对比”标签（候选 + 局部重跑）" width="560">
+  <br>
+  <sub>“对比”标签（候选 + 局部重跑）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/readings-apply-same.png" alt="修改读音：相同的词一起改" width="560">
+  <br>
+  <sub>修改读音：相同的词一起改</sub>
+</p>
+
+</details>
+
 **第二批改动（高音人声与只分离人声模式）：**
 
 - **高音人声分离**：女高音、演歌 / 岛呗式高音区、大颤音超出多数模型的训练分布，会漏进伴奏。新增针对性预设：MDX23C（`mdx23c-instvoc`，短 FFT 窗口高频时间分辨率好）、Kim Vocal 2、`instvoc-duality-v2`（偏日系 / anisong）；以及两个"高音增强"预设 `melband-roformer-hi` / `karaoke-roformer-hi`：先把输入降 3 个半音再分离（高音落入模型熟悉的音域、颤音变慢更易跟踪），分轨用精确的整数倍逆变换还原（时间轴不动）；melband 版再用 MDX23C 对伴奏做二次清理，抠出的残留人声加回人声轨。
 - **分离默认预设改为 karaoke-roformer**：只剥主唱、和声留在伴奏里；要提取全部人声（含和声）时选 `melband-roformer`。
 - **只分离人声模式**（极简模式第三种模式 `separate`）：只需要视频、不需要歌词和字幕，流程为 导入 → 人声分离 → 合成伴奏视频（原视频画面 + 伴奏，无字幕；输入只有音频时导出伴奏 m4a）。可上传独立音源（如无损音频）代替视频内嵌音轨做分离。API `POST /api/tasks` 接受 `mode=separate` 和可选的 `audio` 文件；产物由 `service.offvocal_video` 合成。
+
+<details>
+<summary>截图（3 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-presets-hi.png" alt="高音域与“高音增强”分离预设" width="560">
+  <br>
+  <sub>高音域与“高音增强”分离预设</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-presets.png" alt="分离预设（默认 karaoke-roformer，含 Demucs 合并伴奏说明）" width="560">
+  <br>
+  <sub>分离预设（默认 karaoke-roformer，含 Demucs 合并伴奏说明）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/simple-separate-mode.png" alt="极简模式：只分离人声" width="560">
+  <br>
+  <sub>极简模式：只分离人声</sub>
+</p>
+
+</details>
 
 **第三批改动（2026-12-10）：**
 
@@ -154,6 +284,71 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **一键确认全部读音**：注音与分离页新增“确认全部”，把仍待确认的读音一次性锁定（`POST /api/projects/{pid}/readings/confirm-all`），之后规则与 AI 不再覆盖。
 - **测试**：新增 NCM、按行二次分离、保留段响度匹配、背景偏移 / 不循环、音高面板、确认全部读音、以及人工检查 Log / 进度相关的前后端测试。
 
+<details>
+<summary>截图（10 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/input-keep-vocal.png" alt="音频与歌词：勾选行后“不参与分离”" width="560">
+  <br>
+  <sub>音频与歌词：勾选行后“不参与分离”</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-reseparate-tab.png" alt="人工检查：按行二次分离" width="560">
+  <br>
+  <sub>人工检查：按行二次分离</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-reseparate-multi.png" alt="多选行“二次分离所选 N 行”" width="560">
+  <br>
+  <sub>多选行“二次分离所选 N 行”</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/review-ui.png" alt="人工检查（Linear 设计语言）" width="560">
+  <br>
+  <sub>人工检查（Linear 设计语言）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/log-window.png" alt="Log 浮动窗口" width="560">
+  <br>
+  <sub>Log 浮动窗口</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/log-terminal.png" alt="终端日志" width="560">
+  <br>
+  <sub>终端日志</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/input-ncm.png" alt="音频与歌词：NCM 转换卡片" width="720">
+  <br>
+  <sub>音频与歌词：NCM 转换卡片</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-background-sync.png" alt="背景视频：偏移 / 拉伸与“自动对齐”" width="560">
+  <br>
+  <sub>背景视频：偏移 / 拉伸与“自动对齐”</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-pitch-panel.png" alt="卡拉OK字幕页：音高显示面板" width="560">
+  <br>
+  <sub>卡拉OK字幕页：音高显示面板</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-confirm-all.png" alt="一键确认全部待确认读音" width="720">
+  <br>
+  <sub>一键确认全部待确认读音</sub>
+</p>
+
+</details>
+
 **第四批改动（2026-12-13）：**
 
 - **共享歌词（同一首歌的多个项目）**：“音频与歌词”新增“共享歌词”卡片：选另一个项目导入它的歌词并保持同步（`Project.lyrics_link`、`Line.linked_from`）。同步正文、类型（歌词 / 和声）、对齐开关、声部、演唱者及其片段、翻译、音译、倒计时、不参与分离，以及**读音与发音单元**、**行时间与锚点**（可关）、歌词语言和整体偏移；再次同步按来源行匹配，本项目的行 id 与时间留在原行上，本地新增的行保留在末尾，来源没写的翻译不会清掉你配好的。来源歌词改动后，打开该页会自动同步一次（可关），也能手动“立即同步”“解除关联”；来源项目被删除时歌词留在本地。接口：`POST …/lyrics/from-project`、`POST …/lyrics/sync`、`PATCH` / `DELETE …/lyrics/link`。
@@ -163,6 +358,35 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **极简模式默认注音改为平假名**（内置“暖阳”预设），罗马音改为按需选择；极简第 4 步在模板调色板返回前就显示任务实际会用的注音方式。
 - **NCM 转换兼容更多封面布局**：网易云的 `.ncm` 封面头有“两个长度字段”“只有一个长度字段”等几种写法，封面长度写坏时旧代码会把封面数据当成长度读，报“NCM 文件不完整（读取封面时提前结束）”。现在不再依赖长度字段，而是按候选偏移试解密文件头、确认能认出音频格式后才开始转码，封面损坏也不影响转换。
 
+<details>
+<summary>截图（4 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/input-shared-lyrics.png" alt="音频与歌词：共享歌词卡片" width="720">
+  <br>
+  <sub>音频与歌词：共享歌词卡片</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/input-line-kind-harmony.png" alt="行类型新增“和声”" width="720">
+  <br>
+  <sub>行类型新增“和声”</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-harmony-center.png" alt="布局：和声单独一行居中" width="560">
+  <br>
+  <sub>布局：和声单独一行居中</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/simple-ruby-default.png" alt="极简模式：默认平假名注音" width="720">
+  <br>
+  <sub>极简模式：默认平假名注音</sub>
+</p>
+
+</details>
+
 **第五批改动（2026-12-14）：**
 
 - **Demucs 预设真正可用**：`demucs-htdemucs` 是四分轨模型（人声 / 鼓 / 贝斯 / 其他），不输出名为伴奏的分轨，旧代码直接报“分离器没有输出伴奏分轨”。现在把模型自己输出的非人声分轨（Drums + Bass + Other，同一时间轴，不是原曲减人声）合并为伴奏（`_merge_stems`），报告里记录 `instrumental_merged_from`；二次清理通道同样处理。
@@ -171,6 +395,23 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **手动拼接区间毫秒精度 + 获取播放头**：无人声段保留原曲的“手动指定”支持 `m:ss.000`（也接受秒数；`parse_timepoint` 本支持小数秒，补测试固化），每行开始 / 结束旁新增 ⌖ 按钮，一键填入底部播放器的当前播放位置（毫秒）。
 - **终端日志面板宽度修复**：日志浮动窗口的“终端日志”页容器是横向 flex 而内容未声明宽度，长行撑不开、右侧大片留白；改为纵向布局 + 内容占满宽度。
 - **测试**：新增分轨切换 / 删除 / 过期拒用 / API 端点（`tests/test_stem_switch.py`），多分轨合并（`tests/audio/test_audio.py`），毫秒时间点解析（`tests/test_splice.py`）。
+
+<details>
+<summary>截图（2 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/enhance-stems.png" alt="现有分轨：历史中切换 / 删除" width="560">
+  <br>
+  <sub>现有分轨：历史中切换 / 删除</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/karaoke-splice-manual.png" alt="手动指定拼接区间（m:ss.000 与 ⌖ 取播放头）" width="560">
+  <br>
+  <sub>手动指定拼接区间（m:ss.000 与 ⌖ 取播放头）</sub>
+</p>
+
+</details>
 
 ## 文档
 

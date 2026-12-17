@@ -13,12 +13,27 @@ import { loadUpdate, useUpdate } from '@/store/update';
 import { updateHowTo } from '@/components/shell/UpdateBadge';
 import { AiSettingsForm } from '@/components/AiSettingsForm';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
+import { DirInput } from '@/components/DirInput';
 import { loadStorage, StorageDialog } from '@/components/StorageDialog';
 import { StylePanel } from '@/components/karaoke/StylePanel';
-import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Input, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
+import { arrowNav, Badge, Button, Callout, Card, CardBody, CardHeader, Field, Progress, Segmented, Select, Spinner, Switch } from '@/components/ui';
 import { HelpButton, resetTips } from '@/components/guide/Help';
 
 type Simple = AppSettings['simple'];
+
+/** 导出目录: a path box with a browse button; saved on blur and right after picking a folder. */
+function ExportDirInput({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [v, setV] = useState(value);
+  const commit = (next: string) => {
+    const t = next.trim();
+    if (t !== value) onSave(t);
+  };
+  return (
+    <DirInput value={v} onChange={setV} onBlur={() => commit(v)}
+      onPicked={(p) => commit(p)}
+      placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video" ariaLabel="导出目录" />
+  );
+}
 
 // one category at a time (a menu on the left, tabs on a narrow screen): the page is never one long list
 const TABS = [
@@ -72,6 +87,12 @@ export function SimpleSettings() {
     const main = root.current?.closest('main');
     if (main) main.scrollTop = 0;
   };
+  const header = (
+    <div>
+      <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+      <p className="mt-1 text-sm text-muted">“开始制作”会按这里的选项自动完成每一步。修改立即保存，只对之后添加的任务生效（已在队列里的任务按添加时的选项完成）。</p>
+    </div>
+  );
   if (!settings) {
     const retry = async () => {
       setRetrying(true);
@@ -79,7 +100,7 @@ export function SimpleSettings() {
     };
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+        {header}
         {settingsError ? (
           <Callout tone="danger" title="读取设置失败" actions={<Button size="sm" loading={retrying} onClick={() => void retry()}>重试</Button>}>
             {settingsError}
@@ -95,10 +116,7 @@ export function SimpleSettings() {
 
   return (
     <div ref={root} className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
-        <p className="mt-1 text-sm text-muted">“开始制作”会按这里的选项自动完成每一步。修改立即保存，只对之后添加的任务生效（已在队列里的任务按添加时的选项完成）。</p>
-      </div>
+      {header}
 
       <div className="grid items-start gap-6 md:grid-cols-[168px_minmax(0,1fr)]">
         <SettingsNav value={tab} onChange={setTab} />
@@ -238,12 +256,8 @@ export function SimpleSettings() {
                   <p className="mt-1 text-xs text-muted">有可用的显卡编码器（NVIDIA / Intel / AMD，Mac 上烧录进视频时）就用它，否则或失败时自动改用 CPU。对画质不满意可以关掉。详细模式导出的视频也使用这个设置。</p>
                 </div>
                 <Field label="导出目录" hint="留空 = 每个项目自己的 exports 文件夹（~/.kara_align/projects/<项目>/exports）。设置后所有项目的导出视频和混音都写进这个目录。">
-                  <Input defaultValue={settings.export_dir ?? ''} key={`e-${settings.export_dir}`}
-                    placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video"
-                    onBlur={(e) => {
-                      const v = e.target.value.trim();
-                      if (v !== (settings.export_dir ?? '')) void run(() => saveSettings({ export_dir: v }), '保存设置失败');
-                    }} />
+                  <ExportDirInput key={`e-${settings.export_dir}`} value={settings.export_dir ?? ''}
+                    onSave={(v) => void run(() => saveSettings({ export_dir: v }), '保存设置失败')} />
                 </Field>
               </CardBody>
             </Card>
