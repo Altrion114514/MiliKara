@@ -507,6 +507,8 @@ def test_pitch_overlay_uses_current_vocals_once_and_warns_on_stale_stem(tmp_path
     import kara_align.karaoke.render as R
 
     h = _project(tmp_path)
+    h.project.karaoke.pitch.mode = "full"  # this test checks pitch source selection, not line windows
+    h.save()
     sample_rate = 22050
     t = np.arange(sample_rate // 2, dtype=np.float64) / sample_rate
     vocal_path = tmp_path / "vocals.wav"
@@ -533,7 +535,7 @@ def test_pitch_overlay_uses_current_vocals_once_and_warns_on_stale_stem(tmp_path
     assert len(loaded) == 1
     assert loaded[0] == str(S.asset_path(h, h.project.asset("vocals")))
     assert len(burned) == 2 and all("E6 · ~1319 Hz" in text for text in burned)
-    assert any("Dialogue: 20,0:00:00.10," in line and "E6 · ~1319 Hz" in line
+    assert any("0:00:00.10," in line and "E6 · ~1319 Hz" in line
                for line in burned[0].splitlines())
     assert not any("改用原曲" in warning for warning in out["warnings"])
 
@@ -545,7 +547,8 @@ def test_pitch_overlay_uses_current_vocals_once_and_warns_on_stale_stem(tmp_path
     out = S.karaoke_burn_versions(h, ["original"], background="black", pitch_overlay=True)
     assert loaded == [str(S.asset_path(h, h.project.asset("original")))]
     assert "没有可用的当前人声分轨" in out["warnings"][0]
-    assert "原曲（可能误判）" in burned[0]
+    assert "音高曲线 ·" not in burned[0]  # the old caption with the source label is gone
+    assert "原曲（可能误判）" not in burned[0]
 
 
 def test_pitch_overlay_ass_events_follow_video_audio_offset():
@@ -572,15 +575,65 @@ def test_pitch_overlay_style_options():
                          show_grid=False, show_hz=False, opacity=90)
     text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=1000, style=style)
     assert "A4" in text and "~440 Hz" not in text  # Hz left out
-    assert "\\1c&H000000FF&" in text  # red curve (BGR)
+    assert "\\1c&H0000FF&" in text  # red curve (BGR)
     assert "\\bord6\\" in text  # the thicker curve
     assert "C4" not in text  # grid labels hidden
-    assert "\\1c&H1A000000&" in text  # 90 % opaque panel
+    assert "\\1a&H1A&" in text  # 90 % opaque panel (alpha 16 = 0x1A)
     # bottom: the note label sits in the lower half of the frame
     import re
 
     y = re.search(r"\\pos\(\d+,(\d+)\)[^\n]*A4", text)
     assert y is not None and int(y.group(1)) > 540
+
+
+def test_pitch_overlay_modes_and_movable_box():
+    from kara_align.karaoke.pitch import append_pitch_overlay
+    from kara_align.models import KaraokePitch
+
+    base = "[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    times = np.arange(0, 6000, 20, dtype=np.float32)
+    frequencies = np.full(times.shape, 440.0, dtype=np.float32)
+    lines = [(1000, 2000), (4000, 5000)]
+
+    line_text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                     style=KaraokePitch(mode="line"), lines=lines)
+    # 当前歌词：note labels exist only inside the two lyric windows (with a little lead-in), not at 3 s
+    note_events = [l for l in line_text.splitlines() if l.startswith("Dialogue: 24,")]
+    assert len(note_events) >= 2
+    note_starts = [_ms(l.split(",")[1]) for l in note_events]
+    assert any(800 <= s <= 1000 for s in note_starts)
+    assert any(3800 <= s <= 4000 for s in note_starts)
+    assert not any(2500 <= s <= 3500 for s in note_starts)
+    assert "音高曲线" not in line_text and "人声分轨" not in line_text
+
+    scroll_text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                       style=KaraokePitch(mode="scroll", window_ms=3000))
+    assert "\\move(" in scroll_text and "\\clip(" in scroll_text and "A4" in scroll_text
+    assert "音高曲线" not in scroll_text
+
+    full_text = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                     style=KaraokePitch(mode="full"))
+    assert "\\move(" in full_text  # moving playhead across the whole song
+    assert len(full_text.splitlines()) < len(scroll_text.splitlines())  # one curve event, not per window
+
+    small = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                 style=KaraokePitch(mode="full", box_h_pct=18))
+    tall = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                style=KaraokePitch(mode="full", box_h_pct=35, box_x_pct=20, box_y_pct=30,
+                                                   box_w_pct=50))
+    import re
+    fs_small = int(re.search(r"\\fs(\d+)", small).group(1))
+    fs_tall = int(re.search(r"\\fs(\d+)", tall).group(1))
+    assert fs_tall > fs_small  # note-name size follows the panel height
+    pos = re.search(r"\\pos\((\d+),(\d+)\)[^\n]*A4", tall)
+    assert pos is not None
+    # x = 20 % of 1920, y = 30 % of 1080 (plus padding)
+    assert 384 <= int(pos.group(1)) <= 420 and 324 <= int(pos.group(2)) <= 360
+    centered = append_pitch_overlay(base, times, frequencies, size=(1920, 1080), duration_ms=6000,
+                                    style=KaraokePitch(mode="full", position="center", position_x="center",
+                                                       box_w_pct=50, box_h_pct=20))
+    cpos = re.search(r"\\pos\((\d+),(\d+)\)[^\n]*A4", centered)
+    assert cpos is not None and 480 <= int(cpos.group(1)) <= 520 and 440 <= int(cpos.group(2)) <= 470
 
 
 @needs_ffmpeg

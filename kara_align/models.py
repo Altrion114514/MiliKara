@@ -670,7 +670,7 @@ class VideoAsset(_Base):
 
 
 class BackgroundAsset(_Base):
-    """A picture, or a video played in a loop, shown behind the karaoke subtitles instead of a video
+    """A picture, or a video shown behind the karaoke subtitles instead of a video
     of the song (kara_align.karaoke.background)."""
 
     id: str = Field(default_factory=lambda: new_id("b"))
@@ -681,6 +681,11 @@ class BackgroundAsset(_Base):
     width: int
     height: int
     duration_ms: Optional[int] = None  # video only
+    # the live-take offset / tempo alignment, kept so a refresh keeps the chosen values
+    sync_enabled: bool = False  # the "应用偏移 / 拉伸" checkbox
+    offset_s: float = 0.5  # background video start offset in seconds (negative = black lead-in)
+    stretch: float = 1.0  # 1 = the video's own tempo; >1 plays it slower to follow the song
+    offset_unit: Literal["s", "ms"] = "s"  # only how the offset field is shown
 
 
 # ---------------------------------------------------------------------------
@@ -958,15 +963,25 @@ class KaraokePitch(_KaraokeBase):
     """Pitch curve / note-name overlay (karaoke.pitch), drawn in the preview and burned videos."""
 
     enabled: bool = False
-    position: Literal["top", "bottom"] = "top"  # panel along the top or bottom edge
-    height_pct: int = Field(default=100, ge=50, le=200)  # % of the default graph height
+    position: Literal["top", "center", "bottom"] = "top"  # vertical anchor (top / center / bottom)
+    position_x: Literal["left", "center", "right"] = "left"  # horizontal anchor (left / center / right)
+    height_pct: int = Field(default=100, ge=50, le=200)  # legacy graph height %, used until the box is resized
     curve_color: str = _color("#70FFD8")
     curve_width: float = Field(default=3.0, ge=1.0, le=12.0)  # px at 1920 wide
     note_color: str = _color("#80D8FF")
     note_size_pct: int = Field(default=100, ge=50, le=200)  # % of the default note-label size
     show_grid: bool = True  # octave lines with their C labels
     show_hz: bool = True  # "~440 Hz" beside the note name
-    opacity: int = Field(default=62, ge=0, le=100)  # panel background opacity %
+    opacity: int = Field(default=62, ge=0, le=100)  # panel background opacity % (0 = invisible fill)
+    # what part of the song the curve shows: the current lyric line, a window flowing past a fixed
+    # playhead, or the whole song squeezed into the box
+    mode: Literal["line", "scroll", "full"] = "line"
+    window_ms: int = Field(default=6000, ge=2000, le=20000)  # visible span in the flowing view
+    # panel box, in % of the frame (None = automatic: margins / legacy position + height_pct)
+    box_x_pct: Optional[float] = Field(default=None, ge=0, le=100)
+    box_y_pct: Optional[float] = Field(default=None, ge=0, le=100)
+    box_w_pct: float = Field(default=92.0, ge=20.0, le=100.0)
+    box_h_pct: Optional[float] = Field(default=None, ge=8.0, le=65.0)
 
 
 SongInfoField = Literal["title", "artist", "album", "lyricist", "composer", "arranger"]

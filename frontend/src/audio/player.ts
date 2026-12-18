@@ -20,6 +20,20 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ProjectView, Role, Source } from '@/lib/types';
 
 const ROLES: Role[] = ['original', 'vocals', 'instrumental'];
+export const MONITOR_VOLUME_KEY = 'kara.volume';
+const DEFAULT_MONITOR_VOLUME = 0.9;
+
+/** The player volume saved by the last session (0–1); falls back to 90 %. */
+export function storedMonitorVolume(): number {
+  try {
+    const raw = localStorage.getItem(MONITOR_VOLUME_KEY);
+    if (raw !== null) {
+      const v = Number(raw);
+      if (Number.isFinite(v) && v >= 0 && v <= 1) return v;
+    }
+  } catch { /* private mode / no storage */ }
+  return DEFAULT_MONITOR_VOLUME;
+}
 
 interface Node { role: Role; src: AudioBufferSourceNode; gain: GainNode }
 
@@ -47,7 +61,7 @@ class Player {
   private pendingPlay: number | null = null;
   loop: { on: boolean; start: number | null; end: number | null } = { on: false, start: null, end: null };
   mix = { p: 100, q: 100, master: 1, bus: 1 };
-  monitorVolume = 0.9;
+  monitorVolume = storedMonitorVolume();
   durationMs = 0;
   error: string | null = null;
 
@@ -440,8 +454,10 @@ class Player {
   }
 
   setMonitorVolume(v: number) {
-    this.monitorVolume = v;
-    if (this.monitor && this.ctx) this.monitor.gain.setTargetAtTime(v, this.ctx.currentTime, 0.01);
+    const volume = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+    this.monitorVolume = volume;
+    try { localStorage.setItem(MONITOR_VOLUME_KEY, String(volume)); } catch { /* private mode / no storage */ }
+    if (this.monitor && this.ctx) this.monitor.gain.setTargetAtTime(volume, this.ctx.currentTime, 0.01);
     this.emit();
   }
 }

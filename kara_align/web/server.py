@@ -1531,6 +1531,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         S.clear_background(h)
         return view(h)
 
+    @app.put("/api/projects/{pid}/background/sync")
+    def put_background_sync(pid: str, body: dict):
+        """Persist the background video's offset / stretch / checkbox settings for refreshes."""
+        try:
+            return S.set_background_sync(handle(pid), body or {})
+        except S.ServiceError as e:
+            raise HTTPException(400, str(e)) from e
+
     @app.get("/api/projects/{pid}/background/file")
     def background_file(pid: str):
         from ..project import store

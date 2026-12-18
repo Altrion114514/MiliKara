@@ -258,6 +258,7 @@ export interface AiRoundtrip { id: string; created: string; snapshot_id: string;
 export interface BackgroundAsset {
   id: string; sha256: string; path: string; filename: string | null; kind: 'image' | 'video';
   width: number; height: number; duration_ms: number | null;
+  sync_enabled?: boolean; offset_s?: number; stretch?: number; offset_unit?: 's' | 'ms';
 }
 
 /** What a burned video shows by default (ProjectView.view.picture). */
@@ -345,7 +346,8 @@ export interface KaraokeStyle {
 
 export interface KaraokePitch {
   enabled: boolean;
-  position: 'top' | 'bottom';
+  position: 'top' | 'center' | 'bottom';
+  position_x: 'left' | 'center' | 'right';
   height_pct: number;
   curve_color: string;
   curve_width: number;
@@ -354,12 +356,30 @@ export interface KaraokePitch {
   show_grid: boolean;
   show_hz: boolean;
   opacity: number;
+  mode: 'line' | 'scroll' | 'full';
+  window_ms: number;
+  box_x_pct: number | null;
+  box_y_pct: number | null;
+  box_w_pct: number;
+  box_h_pct: number | null;
 }
 
 export const PITCH_DEFAULTS: KaraokePitch = {
-  enabled: false, position: 'top', height_pct: 100, curve_color: '#70FFD8', curve_width: 3,
+  enabled: false, position: 'top', position_x: 'left', height_pct: 100, curve_color: '#70FFD8', curve_width: 3,
   note_color: '#80D8FF', note_size_pct: 100, show_grid: true, show_hz: true, opacity: 62,
+  mode: 'line', window_ms: 6000, box_x_pct: null, box_y_pct: null, box_w_pct: 92, box_h_pct: null,
 };
+
+const pct = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** The pitch panel's box in % of the frame — the same layout as karaoke/pitch.py. */
+export function pitchBox(p: KaraokePitch): { x: number; y: number; w: number; h: number } {
+  const w = pct(p.box_w_pct ?? 92, 20, 100);
+  const h = pct(p.box_h_pct ?? (20 * (p.height_pct ?? 100)) / 100, 8, 65);
+  const x = pct(p.box_x_pct ?? (p.position_x === 'center' ? (100 - w) / 2 : p.position_x === 'right' ? 100 - 4 - w : 4), 0, 100 - w);
+  const y = pct(p.box_y_pct ?? (p.position === 'top' ? 3.5 : p.position === 'center' ? (100 - h) / 2 : 100 - 3.5 - h), 0, 100 - h);
+  return { x, y, w, h };
+}
 
 export interface KaraokeCountdown { intro: boolean; interlude: boolean; min_gap_ms: number; dots: number }
 

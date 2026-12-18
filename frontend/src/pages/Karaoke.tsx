@@ -7,7 +7,7 @@ import { api } from '@/lib/api';
 import { fmtMs, fmtRelative, parseTime } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { AudioVersion, BurnedVideo, FontFamily, Job, KaraokePitch, KaraokeStyle, PictureInfo, ProjectView, SongInfo } from '@/lib/types';
-import { PITCH_DEFAULTS, isSung } from '@/lib/types';
+import { PITCH_DEFAULTS, isSung, pitchBox } from '@/lib/types';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import {
@@ -38,8 +38,25 @@ function fmtPlayhead(): string {
   return `${m}:${String(s).padStart(2, '0')}.${String(total % 1000).padStart(3, '0')}`;
 }
 
+interface BackgroundSyncSettings { sync_enabled: boolean; offset_s: number; stretch: number; offset_unit: 's' | 'ms' }
+
+function backgroundSyncOf(project: ProjectView['project']): BackgroundSyncSettings {
+  const b = project.background;
+  return {
+    sync_enabled: b?.sync_enabled ?? false,
+    offset_s: b?.offset_s ?? 0.5,
+    stretch: b?.stretch ?? 1,
+    offset_unit: b?.offset_unit ?? 's',
+  };
+}
+
+function fmtBackgroundOffset(offsetS: number, unit: 's' | 'ms'): string {
+  return unit === 'ms' ? String(Math.round(offsetS * 1000)) : String(offsetS);
+}
+
 export function KaraokePage() {
   const project = useProject()!;
+  const pid = project.id;
   // subtitles, preview, ASS and the video always use the project's current (active) result
   const result = useActiveResult();
   const viewed = useResult();
@@ -48,23 +65,63 @@ export function KaraokePage() {
   const [songInfo, setSongInfo] = useState<SongInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [trimBackgroundStart, setTrimBackgroundStart] = useState(false);
-  const [backgroundOffset, setBackgroundOffset] = useState('0.5');
-  const [backgroundOffsetUnit, setBackgroundOffsetUnit] = useState<'s' | 'ms'>('s');
-  const [backgroundStretch, setBackgroundStretch] = useState('1');
+  const initialBgSync = backgroundSyncOf(project);
+  const [trimBackgroundStart, setTrimBackgroundStart] = useState(initialBgSync.sync_enabled);
+  const [backgroundOffset, setBackgroundOffset] = useState(() => fmtBackgroundOffset(initialBgSync.offset_s, initialBgSync.offset_unit));
+  const [backgroundOffsetUnit, setBackgroundOffsetUnit] = useState<'s' | 'ms'>(initialBgSync.offset_unit);
+  const [backgroundStretch, setBackgroundStretch] = useState(String(initialBgSync.stretch));
   const parsedBackgroundOffset = backgroundOffset.trim() ? Number(backgroundOffset) : NaN;
   const parsedBackgroundStretch = backgroundStretch.trim() ? Number(backgroundStretch) : NaN;
-  const backgroundOffsetS = trimBackgroundStart
-    ? Number.isFinite(parsedBackgroundOffset) ? parsedBackgroundOffset / (backgroundOffsetUnit === 'ms' ? 1000 : 1) : null
-    : 0;
+  const backgroundOffsetSeconds = Number.isFinite(parsedBackgroundOffset)
+    ? parsedBackgroundOffset / (backgroundOffsetUnit === 'ms' ? 1000 : 1)
+    : null;
+  const backgroundStretchInput = Number.isFinite(parsedBackgroundStretch)
+    && parsedBackgroundStretch >= 0.5 && parsedBackgroundStretch <= 2 ? parsedBackgroundStretch : null;
+  const backgroundOffsetS = trimBackgroundStart ? backgroundOffsetSeconds : 0;
   // 1 = the video's own tempo; >1 plays it slower so a live take follows the song
-  const backgroundStretchValue = trimBackgroundStart
-    ? Number.isFinite(parsedBackgroundStretch) && parsedBackgroundStretch >= 0.5 && parsedBackgroundStretch <= 2
-      ? parsedBackgroundStretch
-      : null
-    : 1;
+  const backgroundStretchValue = trimBackgroundStart ? backgroundStretchInput : 1;
+  const bgKey = project.background ? `${project.background.id}:${project.background.sha256}` : '';
+  const lastBgSync = useRef<BackgroundSyncSettings>(initialBgSync);
+
+  // Restore the saved offset / stretch controls when the background loads or is replaced.
+  useEffect(() => {
+    const b = project.background;
+    if (!b) return;
+    const saved = backgroundSyncOf(project);
+    setTrimBackgroundStart(saved.sync_enabled);
+    setBackgroundOffsetUnit(saved.offset_unit);
+    setBackgroundOffset(fmtBackgroundOffset(saved.offset_s, saved.offset_unit));
+    setBackgroundStretch(String(saved.stretch));
+    lastBgSync.current = saved;
+  }, [bgKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Persist manual edits / 自动对齐 results so a refresh does not lose the alignment.
+  useEffect(() => {
+    if (!project.background || project.background.kind !== 'video') return;
+    if (backgroundOffsetSeconds === null || backgroundStretchInput === null) return;
+    const next: BackgroundSyncSettings = {
+      sync_enabled: trimBackgroundStart,
+      offset_s: backgroundOffsetSeconds,
+      stretch: backgroundStretchInput,
+      offset_unit: backgroundOffsetUnit,
+    };
+    const prev = lastBgSync.current;
+    if (prev.sync_enabled === next.sync_enabled && Math.abs(prev.offset_s - next.offset_s) < 1e-9
+      && Math.abs(prev.stretch - next.stretch) < 1e-9 && prev.offset_unit === next.offset_unit) return;
+    const timer = window.setTimeout(() => {
+      lastBgSync.current = next;
+      void run(async () => {
+        try {
+          await api.put(`/api/projects/${pid}/background/sync`, next);
+        } catch (e) {
+          lastBgSync.current = prev;
+          throw e;
+        }
+      }, '保存背景对齐设置失败');
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [pid, bgKey, trimBackgroundStart, backgroundOffsetSeconds, backgroundStretchInput, backgroundOffsetUnit]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = useRef(false);
-  const pid = project.id;
   const styleCol = useFitHeight();
 
   useEffect(() => { void resumeJobs(pid); }, [pid]);  // a video made while this page was closed keeps its download link
@@ -208,7 +265,7 @@ export function KaraokePage() {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,340px)] xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="min-w-0 space-y-6">
           <PreviewCard style={style} lines={lines} refreshKey={`${songInfo?.text ?? ''}|${lines.map((l) => l.countdown ?? '').join()}`}
-            backgroundOffsetS={backgroundOffsetS} backgroundStretch={backgroundStretchValue} />
+            backgroundOffsetS={backgroundOffsetS} backgroundStretch={backgroundStretchValue} onStyleChange={change} />
           <BurnCard style={style} patch={patch} beforeBurn={flush} trimBackgroundStart={trimBackgroundStart}
             onTrimBackgroundStart={setTrimBackgroundStart} backgroundOffsetS={backgroundOffsetS}
             backgroundOffset={backgroundOffset} onBackgroundOffsetChange={setBackgroundOffset}
@@ -263,7 +320,9 @@ function SideColumn({ style, change, fonts, songInfo, saveInfoText, translated, 
               countdownLines={countdownLines}
               songInfo={{ data: songInfo, onText: (t) => void saveInfoText(t) }} />
           ) : (
-            <PitchPanel style={style} onChange={change} />
+            <div className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 pb-2">
+              <PitchPanel style={style} onChange={change} />
+            </div>
           )}
         </CardBody>
       </Card>
@@ -300,9 +359,9 @@ function Header() {
 
 // ------------------------------------------------------------------ preview
 
-function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundStretch }: {
+function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundStretch, onStyleChange }: {
   style: KaraokeStyle; lines: LineSpan[]; refreshKey: string; backgroundOffsetS: number | null;
-  backgroundStretch: number | null;
+  backgroundStretch: number | null; onStyleChange: (next: KaraokeStyle) => void;
 }) {
   const [lineIdx, setLineIdx] = useState(0);
   const [pct, setPct] = useState(40);
@@ -382,8 +441,9 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
             options={[{ value: 'auto', label: pic.source === 'background' ? '背景' : '视频画面' }, { value: 'black', label: '纯黑' }]} />
         ) : undefined} />
       <CardBody className="space-y-4">
-        <div className="relative overflow-hidden rounded-xl bg-black ring-1 ring-line" style={{ aspectRatio: `${w} / ${h}` }}>
+        <div data-pitch-frame className="relative overflow-hidden rounded-xl bg-black ring-1 ring-line" style={{ aspectRatio: `${w} / ${h}` }}>
           {url && <img src={url} alt={`${fmtMs(t)} 的字幕预览`} className="absolute inset-0 size-full object-contain" />}
+          {style.pitch?.enabled && <PitchBoxOverlay style={style} onChange={onStyleChange} />}
           {loading && (
             <div className="absolute top-3 right-3 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-xs text-white/80">
               <Loader2 className="size-3.5 animate-spin" />渲染中
@@ -433,6 +493,87 @@ function PreviewCard({ style, lines, refreshKey, backgroundOffsetS, backgroundSt
         )}
       </CardBody>
     </Card>
+  );
+}
+
+/** In-preview pitch panel frame: drag to move, drag the lower-right corner to resize. */
+function PitchBoxOverlay({ style, onChange }: { style: KaraokeStyle; onChange: (next: KaraokeStyle) => void }) {
+  const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), Math.max(lo, hi));
+  const pitch: KaraokePitch = { ...PITCH_DEFAULTS, ...style.pitch };
+  const base = pitchBox(pitch);
+  const [draft, setDraft] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const current = draft ?? base;
+  const dragRef = useRef<{ base: { x: number; y: number; w: number; h: number }; rect: DOMRect } | null>(null);
+
+  const begin = (mode: 'move' | 'resize') => (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const frame = e.currentTarget.closest('[data-pitch-frame]') as HTMLElement | null;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let next = base;
+    dragRef.current = { base, rect };
+    setDraft(base);
+    const onMove = (ev: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const dx = (ev.clientX - startX) / drag.rect.width * 100;
+      const dy = (ev.clientY - startY) / drag.rect.height * 100;
+      if (mode === 'move') {
+        next = {
+          x: clamp(drag.base.x + dx, 0, 100 - drag.base.w),
+          y: clamp(drag.base.y + dy, 0, 100 - drag.base.h),
+          w: drag.base.w,
+          h: drag.base.h,
+        };
+      } else {
+        next = {
+          ...drag.base,
+          w: clamp(drag.base.w + dx, 20, 100 - drag.base.x),
+          h: clamp(drag.base.h + dy, 8, Math.min(60, 100 - drag.base.y)),
+        };
+      }
+      setDraft(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      dragRef.current = null;
+      setDraft(null);
+      const w = Math.round(next.w);
+      const h = Math.round(next.h);
+      const x = Math.round(clamp(next.x, 0, 100 - w));
+      const y = Math.round(clamp(next.y, 0, 100 - h));
+      if (x === Math.round(base.x) && y === Math.round(base.y) && w === Math.round(base.w) && h === Math.round(base.h)) return;
+      const nextStyle = structuredClone(style);
+      nextStyle.pitch = { ...PITCH_DEFAULTS, ...nextStyle.pitch, box_x_pct: x, box_y_pct: y, box_w_pct: w, box_h_pct: h };
+      onChange(nextStyle);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  return (
+    <div
+      className="absolute cursor-move touch-none rounded-lg border border-dashed border-white/60 bg-white/[0.04] transition hover:border-accent hover:bg-accent/10"
+      style={{ left: `${current.x}%`, top: `${current.y}%`, width: `${current.w}%`, height: `${current.h}%` }}
+      title="拖动移动音高框；拖右下角调整大小"
+      aria-label="音高面板位置和大小"
+      onPointerDown={begin('move')}
+    >
+      <div
+        className="absolute right-0 bottom-0 size-3 cursor-nwse-resize rounded-tl-md bg-accent/90 ring-1 ring-white/60"
+        title="拖动调整音高框大小"
+        aria-label="调整音高框大小"
+        onPointerDown={begin('resize')}
+      />
+    </div>
   );
 }
 
@@ -699,7 +840,7 @@ function BurnCard({ style, patch, beforeBurn, trimBackgroundStart, onTrimBackgro
               显示音高曲线和音名
             </label>
             <div className="text-xs text-subtle">
-              预览和生成的视频都会叠加（ASS 下载不含）。优先分析当前有效的人声分轨；没有时改用原曲并提示。外观（位置、颜色、字号、面板高度等）在右侧「音高显示」面板里调整。
+              预览和生成的视频都会叠加（ASS 下载不含）。优先分析当前有效的人声分轨；没有时改用原曲并提示。外观（当前歌词 / 流动 / 全曲、位置、大小、颜色、字号、半透明背景等）在右侧「音高显示」面板里调整，也可以直接在预览上拖动音高框和右下角调整大小。
             </div>
           </div>
           {audios.includes('mix') && canMix && (

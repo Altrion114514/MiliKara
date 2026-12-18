@@ -265,6 +265,57 @@ def test_background_sync_endpoint_reports_the_stretch(tmp_path, monkeypatch):
     assert abs(fit["ratio"] - 1 / fast_speed) < 0.02, fit
 
 
+def test_background_sync_settings_persist_and_suggest_is_cached(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import kara_align.audio.io as audio_io
+    from kara_align.audio import timesync
+    from kara_align.web.server import create_app
+
+    monkeypatch.setattr(P.TaskQueue, "_worker", lambda self: None)
+    app = create_app(tmp_path / "workspace")
+    h = app.state.workspace.create("song", "plain")
+    S.add_media(h, _wav(tmp_path / "song.wav"), "original")
+    clip = _clip(tmp_path / "bg.mp4")
+    S.set_background(h, clip)
+    pid = h.project.id
+
+    with TestClient(app) as client:
+        r = client.put(f"/api/projects/{pid}/background/sync", json={
+            "sync_enabled": True, "offset_s": -0.5, "stretch": 1.0419, "offset_unit": "ms"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"sync_enabled": True, "offset_s": -0.5, "stretch": 1.0419, "offset_unit": "ms"}
+        # the values survive a fresh load of the project from disk
+        reloaded = S.open_dir(h.dir)
+        assert reloaded.project.background.sync_enabled is True
+        assert reloaded.project.background.offset_s == -0.5
+        assert reloaded.project.background.stretch == 1.0419
+        assert reloaded.project.background.offset_unit == "ms"
+        # invalid values are rejected and leave the saved ones alone
+        assert client.put(f"/api/projects/{pid}/background/sync", json={"stretch": 3}).status_code == 400
+        assert client.put(f"/api/projects/{pid}/background/sync", json={"sync_enabled": "yes"}).status_code == 400
+        assert client.put(f"/api/projects/{pid}/background/sync", json={"offset_s": "x"}).status_code == 400
+        assert client.put(f"/api/projects/{pid}/background/sync", json={"offset_unit": "min"}).status_code == 400
+        assert S.background_sync(h)["stretch"] == 1.0419
+
+        # 自动对齐 analysis is cached per background + song pair for the handle
+        monkeypatch.setattr(audio_io, "probe_audio", lambda path: {"duration_s": 1.0})
+        monkeypatch.setattr(audio_io, "load_audio", lambda path, **kw: (np.zeros((1, 1000), dtype=np.float32), timesync.ANALYSIS_SR))
+        analysed = []
+
+        def fake_analyse(song, sr, path):
+            analysed.append(path)
+            return {"stretch": 1.04, "ratio": 1 / 1.04, "confident": True, "reason": "",
+                    "residual_ms": 12, "inliers": 20, "windows": 30, "offset_ms": -500}
+
+        monkeypatch.setattr(timesync, "analyse", fake_analyse)
+        first = client.post(f"/api/projects/{pid}/karaoke/background-sync/suggest")
+        second = client.post(f"/api/projects/{pid}/karaoke/background-sync/suggest")
+        assert first.status_code == 200 and second.status_code == 200
+        assert first.json() == second.json()
+        assert len(analysed) == 1  # the second click reused the cached fit
+
+
 def test_background_stretch_reaches_preview_and_burn(tmp_path, monkeypatch):
     from kara_align.karaoke import render
     from kara_align.karaoke.background import input_args

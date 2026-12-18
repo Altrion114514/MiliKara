@@ -111,6 +111,8 @@ class ProjectHandle:
     previews: dict[str, Any] = field(default_factory=_Previews, repr=False)
     # pitch tracks per source-audio hash: the analysis is reused by every preview frame and burn
     pitch: dict[str, "_PitchAnalysis"] = field(default_factory=dict, repr=False)
+    # background-sync analysis per (background sha, original sha): repeated 自动对齐 is instant
+    background_sync: dict[str, dict] = field(default_factory=dict, repr=False)
     deleted: bool = False
 
     def save(self) -> None:
@@ -1847,6 +1849,47 @@ def cover_background(h: ProjectHandle) -> BackgroundAsset:
         return set_background(h, path, filename="歌曲封面（模糊背景）.jpg")
 
 
+def background_sync(h: ProjectHandle) -> dict:
+    """The saved background-video alignment (offset / stretch / checkbox / unit)."""
+    b = h.project.background
+    if b is None:
+        return {"sync_enabled": False, "offset_s": 0.5, "stretch": 1.0, "offset_unit": "s"}
+    return {"sync_enabled": b.sync_enabled, "offset_s": b.offset_s, "stretch": b.stretch,
+            "offset_unit": b.offset_unit}
+
+
+def set_background_sync(h: ProjectHandle, data: dict) -> dict:
+    """Save the background video's offset / stretch controls so a page refresh keeps them."""
+    if not isinstance(data, dict):
+        raise ServiceError("背景对齐设置必须是对象")
+    with h.lock:
+        b = h.project.background
+        if b is None or b.kind != "video":
+            raise ServiceError("请先添加背景视频")
+        sync_enabled = data.get("sync_enabled", b.sync_enabled)
+        if not isinstance(sync_enabled, bool):
+            raise ServiceError("sync_enabled 必须是布尔值")
+        offset_s = data.get("offset_s", b.offset_s)
+        if isinstance(offset_s, bool) or not isinstance(offset_s, (int, float)) or not math.isfinite(offset_s):
+            raise ServiceError("背景视频偏移量必须是有限数字")
+        if "stretch" in data:
+            stretch = resolve_background_stretch(data.get("stretch"))
+        else:
+            stretch = resolve_background_stretch(b.stretch)
+        offset_unit = data.get("offset_unit", b.offset_unit)
+        if offset_unit not in ("s", "ms"):
+            raise ServiceError("偏移量单位只能是 s 或 ms")
+        changed = (b.sync_enabled, b.offset_s, b.stretch, b.offset_unit) != (
+            sync_enabled, float(offset_s), stretch, offset_unit)
+        b.sync_enabled = sync_enabled
+        b.offset_s = float(offset_s)
+        b.stretch = stretch
+        b.offset_unit = offset_unit
+        if changed:
+            h.save()
+        return background_sync(h)
+
+
 def clear_background(h: ProjectHandle) -> None:
     """Back to the video (or black); the file is deleted."""
     with h.lock:
@@ -1947,8 +1990,8 @@ def karaoke_preview(h: ProjectHandle, t_ms: int, style: Optional[dict] = None, b
             raise ServiceError("请先上传原曲")
         analysis = _karaoke_pitch(h)
         text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
-                                    duration_ms=orig.duration_ms, source_label=analysis.source_label,
-                                    style=k.pitch)
+                                    duration_ms=orig.duration_ms, style=k.pitch,
+                                    lines=_pitch_line_spans(r))
     off = h.project.video.audio_offset_s if video else 0.0
     bg_offset = requested_bg_offset if bg is not None and bg[0].kind == "video" else 0.0
     bg_stretch = requested_bg_stretch if bg is not None and bg[0].kind == "video" else 1.0
@@ -2014,6 +2057,11 @@ def karaoke_suggest_background_sync(h: ProjectHandle) -> dict:
     original = h.project.asset("original")
     if original is None:
         raise ServiceError("请先上传原曲")
+    key = f"{bg[0].sha256}:{original.sha256}"
+    cached = h.background_sync.get(key)
+    if cached is not None:
+        return dict(cached)
+
     try:
         probe_audio(bg[1])
     except AudioError:
@@ -2023,14 +2071,17 @@ def karaoke_suggest_background_sync(h: ProjectHandle) -> dict:
         song, sr = load_audio(asset_path(h, original), mono=True, target_sr=timesync.ANALYSIS_SR)
         fit = timesync.analyse(song[0], sr, bg[1])
         fit["offset_s"] = round(fit["offset_ms"] / 1000.0, 3)
+        h.background_sync[key] = dict(fit)
         return fit
     except (AudioError, ValueError) as e:
         try:
             onset = karaoke_suggest_background_offset(h)
         except ServiceError:
             raise ServiceError(f"无法自动检测背景视频：{e}") from e
-        return {"stretch": 1.0, "ratio": 1.0, "confident": False, "reason": str(e),
-                "residual_ms": None, "inliers": 0, "windows": 0, **onset}
+        out = {"stretch": 1.0, "ratio": 1.0, "confident": False, "reason": str(e),
+               "residual_ms": None, "inliers": 0, "windows": 0, **onset}
+        h.background_sync[key] = dict(out)
+        return out
 
 
 def _trim_gaps_by_vocals(h: ProjectHandle, gaps: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
@@ -2195,6 +2246,12 @@ def _analyze_karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = 
                           source_sha256=source.sha256)
 
 
+def _pitch_line_spans(r) -> list[tuple[float, float]]:
+    """Aligned lyric lines (audio time) for the pitch overlay's per-line view."""
+    return [(float(line.start_ms), float(line.end_ms)) for line in r.lines
+            if line.start_ms is not None and line.end_ms is not None and line.end_ms > line.start_ms]
+
+
 def _karaoke_pitch(h: ProjectHandle, *, cancel: Optional[CancelToken] = None,
                    progress: Optional[Callable[[float, str], None]] = None) -> _PitchAnalysis:
     """The pitch track of the current vocal source, kept on the handle: the preview redraws for
@@ -2267,7 +2324,7 @@ def karaoke_burn(h: ProjectHandle, *, background: str = "auto", audio: str = "or
         warnings.extend(w for w in analysis.warnings if w not in warnings)
         text = append_pitch_overlay(text, analysis.times_ms, analysis.frequencies_hz, size=size,
                                     duration_ms=orig.duration_ms, offset_ms=offset_s * 1000,
-                                    source_label=analysis.source_label, style=k.pitch)
+                                    style=k.pitch, lines=_pitch_line_spans(r))
     stem = Path(h.project.video.filename).stem if video and h.project.video.filename else _export_stem(h)
     pct = float(k.output.vocal_keep_pct if vocal_keep_pct is None else vocal_keep_pct)
     if not 0.0 <= pct <= 100.0:

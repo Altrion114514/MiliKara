@@ -1,6 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fmtMs, parseTime } from '@/lib/format';
+import { MONITOR_VOLUME_KEY, player, storedMonitorVolume } from './player';
 import { Waveform, type Overlays } from './waveform';
+
+describe('player monitor volume', () => {
+  it('saves the chosen volume and restores it on the next visit', () => {
+    expect(storedMonitorVolume()).toBe(0.9);
+    player.setMonitorVolume(0.35);
+    expect(localStorage.getItem(MONITOR_VOLUME_KEY)).toBe('0.35');
+    expect(storedMonitorVolume()).toBe(0.35);
+    player.setMonitorVolume(2);
+    expect(player.monitorVolume).toBe(1);
+    localStorage.setItem(MONITOR_VOLUME_KEY, 'not-a-number');
+    expect(storedMonitorVolume()).toBe(0.9);
+    player.setMonitorVolume(0.9);
+  });
+});
 
 function makeWave(width = 1000, height = 188) {
   const canvas = document.createElement('canvas');

@@ -837,6 +837,18 @@ describe('video in / reduced-vocal video out', () => {
     expect(screen.queryByRole('textbox', { name: /伴奏/ })).toBeNull();
     expect(screen.getByRole('textbox', { name: /音量/ })).toBeInTheDocument();
   });
+
+  it('remembers the dock volume for the next visit', async () => {
+    seedStore('review');
+    serverLike();
+    renderUI(<StudioDock />);
+    const input = screen.getByRole('textbox', { name: /音量/ });
+    await userEvent.clear(input);
+    await userEvent.type(input, '35{Enter}');
+    await waitFor(() => expect(localStorage.getItem('kara.volume')).toBe('0.35'));
+    expect(player.monitorVolume).toBe(0.35);
+    player.setMonitorVolume(0.9);
+  });
 });
 
 describe('dock track switching', () => {
@@ -898,6 +910,10 @@ describe('karaoke subtitles page', () => {
       if (u.endsWith('/karaoke') && init?.method === 'PUT') {
         api.calls.push({ method: 'PUT', url: u, body: JSON.parse(String(init.body)) });
         return json(DEFAULT_STYLE);
+      }
+      if (u.endsWith('/background/sync') && init?.method === 'PUT') {
+        api.calls.push({ method: 'PUT', url: u, body: JSON.parse(String(init.body)) });
+        return json(JSON.parse(String(init.body)));
       }
       if (u.endsWith('/karaoke') && (!init || init.method === 'GET' || !init.method)) return json(DEFAULT_STYLE);
       if (u.endsWith('/karaoke/preview')) {
@@ -1055,6 +1071,8 @@ describe('karaoke subtitles page', () => {
   it('auto-aligns the background picture: offset and stretch, both kept editable', async () => {
     const pv = fixturePV();
     pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
+    (pv.project as any).background = { id: 'b1', sha256: 'a'.repeat(64), path: 'assets/bg.mp4', filename: 'bg.mp4',
+      kind: 'video', width: 1920, height: 1080, duration_ms: 60000, sync_enabled: false, offset_s: 0.5, stretch: 1, offset_unit: 's' };
     seedStore('karaoke', pv);
     const api = karaokeServer();
     const { KaraokePage } = await import('./Karaoke');
@@ -1067,6 +1085,10 @@ describe('karaoke subtitles page', () => {
     expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.0419);
     expect(screen.getByRole('checkbox', { name: '应用背景视频偏移' })).toBeChecked();
     await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/preview')).at(-1)?.body.background_stretch).toBe(1.0419));
+    // the result is saved so a page refresh does not need to align again
+    await waitFor(() => expect(api.find('PUT', '/background/sync').at(-1)?.body).toMatchObject({
+      sync_enabled: true, offset_s: -0.5, stretch: 1.0419, offset_unit: 'ms',
+    }), { timeout: 2000 });
     await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
     await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/burn')).at(-1)?.body.background_stretch).toBe(1.0419));
 
@@ -1077,6 +1099,29 @@ describe('karaoke subtitles page', () => {
     await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频拉伸' }), '1.02');
     expect(screen.getByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(250);
     expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.02);
+  });
+
+  it('restores saved background offset / stretch on load and persists edits', async () => {
+    const pv = fixturePV();
+    pv.view.picture = { source: 'background', kind: 'video', filename: 'bg.mp4', width: 1920, height: 1080 };
+    (pv.project as any).background = { id: 'b1', sha256: 'a'.repeat(64), path: 'assets/bg.mp4', filename: 'bg.mp4',
+      kind: 'video', width: 1920, height: 1080, duration_ms: 60000, sync_enabled: true, offset_s: -0.5, stretch: 1.0419, offset_unit: 'ms' };
+    seedStore('karaoke', pv);
+    const api = karaokeServer();
+    const { KaraokePage } = await import('./Karaoke');
+    renderUI(<KaraokePage />);
+    expect(await screen.findByRole('spinbutton', { name: '背景视频偏移量' })).toHaveValue(-500);
+    expect(screen.getByRole('spinbutton', { name: '背景视频拉伸' })).toHaveValue(1.0419);
+    expect(screen.getByRole('combobox', { name: '背景视频偏移单位' })).toHaveValue('ms');
+    expect(screen.getByRole('checkbox', { name: '应用背景视频偏移' })).toBeChecked();
+    await waitFor(() => expect(api.calls.filter((c) => c.url.endsWith('/karaoke/preview')).at(-1)?.body)
+      .toMatchObject({ background_offset_s: -0.5, background_stretch: 1.0419 }), { timeout: 2000 });
+    // editing saves the new values without needing 自动对齐 again
+    await userEvent.clear(screen.getByRole('spinbutton', { name: '背景视频偏移量' }));
+    await userEvent.type(screen.getByRole('spinbutton', { name: '背景视频偏移量' }), '250');
+    await waitFor(() => expect(api.find('PUT', '/background/sync').at(-1)?.body).toMatchObject({
+      sync_enabled: true, offset_s: 0.25, stretch: 1.0419, offset_unit: 'ms',
+    }), { timeout: 2000 });
   });
 
   it('enables pitch curve and note labels only when requested', async () => {
@@ -1090,6 +1135,36 @@ describe('karaoke subtitles page', () => {
     await userEvent.click(screen.getByRole('button', { name: /一键烧录/ }));
     await waitFor(() => expect(api.calls.some((c) => c.url.endsWith('/karaoke/burn'))).toBe(true));
     expect(api.calls.find((c) => c.url.endsWith('/karaoke/burn'))!.body).toMatchObject({ pitch_overlay: true });
+  });
+
+  it('pitch panel: display modes, movable box and note-size scaling controls', async () => {
+    seedStore('karaoke');
+    const api = karaokeServer();
+    (URL as any).createObjectURL = vi.fn(() => 'blob:x');
+    (URL as any).revokeObjectURL = vi.fn();
+    const { KaraokePage } = await import('./Karaoke');
+    renderUI(<KaraokePage />);
+    await userEvent.click(await screen.findByRole('checkbox', { name: '显示音高曲线和音名' }));
+    await userEvent.click(screen.getByRole('radio', { name: '音高显示' }));
+    expect(screen.getByRole('radio', { name: '当前歌词' })).toBeChecked();
+    await userEvent.click(screen.getByRole('radio', { name: '流动' }));
+    expect(await screen.findByRole('textbox', { name: '滚动时长（输入数值）' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('radio', { name: '全曲' }));
+    expect(screen.queryByRole('textbox', { name: '滚动时长（输入数值）' })).toBeNull();
+    await userEvent.click(screen.getByRole('radio', { name: '上下居中' }));
+    await waitFor(() => expect(api.find('PUT', '/karaoke').at(-1)?.body.pitch.position).toBe('center'), { timeout: 2000 });
+    await userEvent.click(screen.getByRole('radio', { name: '左右居中' }));
+    await waitFor(() => expect(api.find('PUT', '/karaoke').at(-1)?.body.pitch.position_x).toBe('center'), { timeout: 2000 });
+    // the box is also directly visible in the preview and can be moved/resized there
+    expect(await screen.findByLabelText('音高面板位置和大小')).toBeInTheDocument();
+    const width = screen.getByRole('textbox', { name: '面板宽度（输入数值）' }) as HTMLInputElement;
+    await userEvent.clear(width);
+    await userEvent.type(width, '70{Enter}');
+    await waitFor(() => expect(api.find('PUT', '/karaoke').at(-1)?.body.pitch.box_w_pct).toBe(70), { timeout: 2000 });
+    const height = screen.getByRole('textbox', { name: '面板高度（输入数值）' }) as HTMLInputElement;
+    await userEvent.clear(height);
+    await userEvent.type(height, '30{Enter}');
+    await waitFor(() => expect(api.find('PUT', '/karaoke').at(-1)?.body.pitch.box_h_pct).toBe(30), { timeout: 2000 });
   });
 
   it('manual splice ranges go into the burn body', async () => {

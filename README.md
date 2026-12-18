@@ -116,21 +116,6 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 <details>
 <summary>展开查看各批次更新记录与界面截图</summary>
 
-### Nagimagi's PR 第08批改动（2026-12-19）
-
-- **人工检查新增「平均分配」**（`LineDetail.tsx`、`edits.py`、`align-sequence`）：在「整行」区域点「平均分配」，会把这一行所有字平均分到当前行首～行尾之间；适合改过行尾后各字时间差距过大（比如最后一个字占了大半行）的情况。修改会一次保存为人工时间，可一次撤销；原来的「一键对齐」保持不变。
-
-<details>
-<summary>截图（1 张）</summary>
-
-<p align="center">
-  <img src="docs/images/changelog/average-distribute.png" alt="人工检查：整行旁新增平均分配按钮，把各字时间均匀分到行首与行尾之间" width="720">
-  <br>
-  <sub>人工检查的整行区域新增「平均分配」，把各字平均分到行首～行尾之间</sub>
-</p>
-
-</details>
-
 ### Nagimagi's PR 第07批改动（2026-12-19）
 
 - **重新选择分轨后播放器立即刷新**（`player.ts`、`StudioDock.tsx`）：在「注音与分离 → 人声分离」点另一条分轨的「使用这条」后，底部播放器和波形马上切到新分轨，播放停止、进度归零，不再沿用旧分轨的位置。
@@ -138,9 +123,16 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 - **模型下载更稳、进度可见**（`model_download.py`、`separation.py`、`format.ts`）：分离模型改为多连接并行下载，可断点续传并能识别下载不完整的损坏模型；下载百分比会同步显示在任务进度里，不再长时间卡在很低的百分比。
 - **未下载模型与代理提醒**（`LineReseparate.tsx`、`Separation.tsx`、`SimpleSettings.tsx`）：会标出哪些模型还需要下载以及大概多大；选中未下载模型时会提醒开启系统代理（或设置 `HTTPS_PROXY`），并可展开对比各模型的特点与适用场景；刷新页面后不再残留上一次二次分离的失败提示。
 - **存储空间可按模型 / 分轨清理**（`storage.py`、`server.py`、`StorageDialog.tsx`）：单独列出人声分离、听音识别、对齐等模型的位置和大小，可勾选删除；展开项目后可按组查看并单独勾选删除某几对人声 + 伴奏分轨。
+- **人工检查新增「平均分配」**（`LineDetail.tsx`、`edits.py`、`align-sequence`）：在「整行」区域点「平均分配」，会把这一行所有字平均分到当前行首～行尾之间；适合改过行尾后各字时间差距过大（比如最后一个字占了大半行）的情况。修改会一次保存为人工时间，可一次撤销；原来的「一键对齐」保持不变。
+- **音高显示面板焕新**（`karaoke/pitch.py`、`models.py`、`PitchPanel.tsx`、`Karaoke.tsx`、`service.py`）：音高面板改为圆角半透明玻璃卡片，面板不透明度真正生效（可调到全透明），去掉「音高曲线 · 人声分轨」标题，只保留曲线、播放头和当前音名；曲线会清理孤立的八度跳变并桥接短暂的检测断点，不再挤成一团。
+- **分段 / 流动显示与可拖动面板**（`KaraokePitch.mode` / `window_ms` / `box_x_pct` / `box_y_pct` / `box_w_pct` / `box_h_pct`）：新增「当前歌词」（只显示正在唱的这一句，曲线铺满面板）、「流动」（固定播放头，按滚动时长窗口前进）、「全曲」三种显示方式；面板可在预览画面上直接拖动移动、拖右下角调整大小，也可用面板宽度 / 高度 / 水平 / 垂直滑杆微调并重置；音名字号随面板高度与字号滑杆一起缩放。
+- **面板位置双向居中与面板滚动**（`KaraokePitch.position` / `position_x`、`karaoke/pitch.py`、`PitchPanel.tsx`、`Karaoke.tsx`、`types.ts`）：面板位置拆成「左右位置（靠左 / 左右居中 / 靠右）」与「上下位置（顶部 / 上下居中 / 底部）」两组选项，可以只左右居中、只上下居中或双向居中；新增 `position_x` 保存水平锚点，宽度 / 高度变化时自动按锚点重新定位。右侧「音高显示」面板内容放进独立的纵向滚动区域，面板变长时可以用滚动条拉到最底部，不再有下方选项被固定高度裁掉。
+- **背景偏移 / 拉伸设置会保存**（`BackgroundAsset`、`service.py`、`server.py`、`Karaoke.tsx`、`types.ts`）：点「自动对齐」或手动修改后的应用开关、偏移量、偏移单位与拉伸值会保存到项目的背景信息（`sync_enabled` / `offset_s` / `stretch` / `offset_unit`），刷新页面或重新打开项目后自动恢复，预览和烧录继续沿用同一套对齐，不必每次重新对齐。
+- **自动对齐结果缓存**（`service.py`）：同一背景视频与原曲的节奏分析结果按（背景视频, 原曲）缓存在打开的项目上，再次点「自动对齐」直接复用，不再重复分析。
+- **播放器音量记忆**（`frontend/src/audio/player.ts`）：底部播放器的音量会保存到浏览器本地存储（`kara.volume`），刷新页面或重新打开后自动恢复上次调整的音量（默认仍为 90%）；音量依旧只影响本机试听，不写入导出。
 
 <details>
-<summary>截图（5 张）</summary>
+<summary>截图（10 张）</summary>
 
 <p align="center">
   <img src="docs/images/changelog/separation-stem-groups.png" alt="注音与分离：人声分离页签显示已有 3 组人声 + 伴奏" width="720">
@@ -170,6 +162,36 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
   <img src="docs/images/changelog/storage-stem-sets.png" alt="存储空间项目分轨：按组列出人声 + 伴奏分轨并可单独删除" width="560">
   <br>
   <sub>展开项目后按组列出人声 + 伴奏分轨，可单独勾选删除</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/average-distribute.png" alt="人工检查：整行旁新增平均分配按钮，把各字时间均匀分到行首与行尾之间" width="720">
+  <br>
+  <sub>人工检查的整行区域新增「平均分配」，把各字平均分到行首～行尾之间</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/pitch-panel.png" alt="卡拉OK字幕页：圆角半透明音高面板按当前歌词分段显示曲线与音名，右侧可切换当前歌词 / 流动 / 全曲并调整面板大小和位置" width="860">
+  <br>
+  <sub>音高显示面板：圆角半透明、按当前歌词分段显示，右侧可选显示方式并调整面板位置大小</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/pitch-center-axes.png" alt="卡拉OK字幕页：音高面板位置分为左右位置与上下位置两组，左右居中和上下居中同时选中，音高面板在预览画面中双向居中" width="860">
+  <br>
+  <sub>左右居中与上下居中可分别选择，音高面板在画面中双向居中</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/background-sync-persist.png" alt="卡拉OK字幕页：背景视频的“应用偏移 / 拉伸”开关、偏移量 -500 毫秒与拉伸 1.0419 在刷新页面后仍然保留" width="860">
+  <br>
+  <sub>刷新页面后背景视频的偏移 / 拉伸设置仍然保留，无需重新对齐</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/volume-persist.png" alt="刷新页面后底部播放器音量仍保持上次调整的 42%" width="860">
+  <br>
+  <sub>刷新页面后播放器音量自动恢复为上次调整的 42%</sub>
 </p>
 
 </details>
