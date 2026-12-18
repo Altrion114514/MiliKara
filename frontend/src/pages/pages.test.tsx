@@ -233,6 +233,21 @@ describe('interactions', () => {
     await waitFor(() => expect(useApp.getState().undo.at(-1)?.label).toBe('一键对齐整行'));
   });
 
+  it('review: 平均分配 sends the current line head and tail', async () => {
+    seedStore('review');
+    const api = serverLike();
+    renderUI(<ReviewPage />);
+    const lineId = useApp.getState().selLineId!;
+    const units = currentResult()!.units.filter((u) => u.line_id === lineId && u.start_ms !== null && u.end_ms !== null);
+    const startMs = Math.min(...units.map((u) => u.start_ms!));
+    const endMs = Math.max(...units.map((u) => u.end_ms!));
+
+    await userEvent.click(await screen.findByRole('button', { name: '平均分配' }));
+    await waitFor(() => expect(api.find('POST', '/align-sequence')).toHaveLength(1));
+    expect(api.find('POST', '/align-sequence')[0].body).toEqual({ start_ms: startMs, end_ms: endMs });
+    await waitFor(() => expect(useApp.getState().undo.at(-1)?.label).toBe('平均分配整行'));
+  });
+
   it('review: taking the playhead anchors only the selected line boundary unit', async () => {
     seedStore('review');
     const api = serverLike();

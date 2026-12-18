@@ -3407,7 +3407,8 @@ def activate_result(h: ProjectHandle, result_id: str) -> None:
         h.save()
 
 
-def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms: int) -> list[UnitTiming]:
+def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms: int,
+                        end_ms: Optional[int] = None) -> list[UnitTiming]:
     """Save a non-overlapping sequential timing correction for one line."""
     from .project.edits import EditError, align_line_sequence as align
 
@@ -3416,7 +3417,8 @@ def align_line_sequence(h: ProjectHandle, result_id: str, line_id: str, start_ms
         source_issues = [i for i in target.issues if i.line_id == line_id]
         original = h.project.asset("original")
         try:
-            units = align(target, line_id, start_ms, duration_ms=original.duration_ms if original else None)
+            units = align(target, line_id, start_ms, end_ms=end_ms,
+                          duration_ms=original.duration_ms if original else None)
         except EditError as e:
             raise ServiceError(str(e)) from e
         _recheck_adopted(h.project, target, [line_id], source_issues)

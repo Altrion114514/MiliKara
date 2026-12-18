@@ -116,6 +116,21 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 <details>
 <summary>展开查看各批次更新记录与界面截图</summary>
 
+### Nagimagi's PR 第08批改动（2026-12-19）
+
+- **人工检查新增「平均分配」**（`LineDetail.tsx`、`edits.py`、`align-sequence`）：在「整行」区域点「平均分配」，会把这一行所有字平均分到当前行首～行尾之间；适合改过行尾后各字时间差距过大（比如最后一个字占了大半行）的情况。修改会一次保存为人工时间，可一次撤销；原来的「一键对齐」保持不变。
+
+<details>
+<summary>截图（1 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/average-distribute.png" alt="人工检查：整行旁新增平均分配按钮，把各字时间均匀分到行首与行尾之间" width="720">
+  <br>
+  <sub>人工检查的整行区域新增「平均分配」，把各字平均分到行首～行尾之间</sub>
+</p>
+
+</details>
+
 ### Nagimagi's PR 第07批改动（2026-12-19）
 
 - **重新选择分轨后播放器立即刷新**（`player.ts`、`StudioDock.tsx`）：在「注音与分离 → 人声分离」点另一条分轨的「使用这条」后，底部播放器和波形马上切到新分轨，播放停止、进度归零，不再沿用旧分轨的位置。

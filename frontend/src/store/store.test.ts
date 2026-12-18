@@ -82,6 +82,32 @@ describe('manual edits with undo/redo', () => {
     });
   });
 
+  it('evenly distributes a line across its head and tail as one undo step', async () => {
+    const r = currentResult()!;
+    const lineId = r.units[0].line_id;
+    const units = r.units.filter((u) => u.line_id === lineId);
+    const startMs = units[0].start_ms!;
+    const endMs = Math.max(...units.map((u) => u.end_ms!)) + 1000;
+    const aligned = units.map((u, i) => ({
+      ...structuredClone(u),
+      start_ms: startMs + i * 250,
+      end_ms: startMs + (i + 1) * 250,
+      manual: { start_ms: startMs + i * 250, end_ms: startMs + (i + 1) * 250, locked: true, at: '', note: '平均分配' },
+    }));
+    const api = mockApi({
+      [`POST /api/projects/${useApp.getState().pid}/results/${r.id}/lines/${lineId}/align-sequence`]: () => ({
+        units: aligned,
+        line: { ...r.lines.find((x) => x.line_id === lineId)!, start_ms: startMs, end_ms: startMs + aligned.length * 250 },
+        issues: [],
+      }),
+    });
+
+    await alignLineSequence(lineId, startMs, r.id, endMs);
+
+    expect(api.find('POST', '/align-sequence')[0].body).toEqual({ start_ms: startMs, end_ms: endMs });
+    expect(useApp.getState().undo.at(-1)).toMatchObject({ label: '平均分配整行' });
+  });
+
   it('edit → undo → redo goes through the server and restores exact states', async () => {
     const calls: any[] = [];
     const respond = unitResponder(calls);

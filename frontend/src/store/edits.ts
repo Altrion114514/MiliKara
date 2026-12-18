@@ -102,8 +102,8 @@ function retime(rid: string | undefined, unitIds: string[], url: (pid: string, r
   }, '调整失败'));
 }
 
-/** Align a line's units in sequence and save them as one undoable manual edit. */
-export function alignLineSequence(lineId: string, startMs: number, rid = currentResult()?.id) {
+/** Align a line's units in sequence (or evenly across [startMs, endMs]) and save one undoable edit. */
+export function alignLineSequence(lineId: string, startMs: number, rid = currentResult()?.id, endMs?: number) {
   const pid = useApp.getState().pid;
   if (!rid || !pid) return Promise.resolve();
   return serial(() => run(async () => {
@@ -112,16 +112,16 @@ export function alignLineSequence(lineId: string, startMs: number, rid = current
     const before = new Map(lineUnits.map((u) => [u.unit_id, u.manual ?? null]));
     const response = await api.post<{ units: UnitTiming[]; line: LineTiming; issues: Issue[] }>(
       `/api/projects/${pid}/results/${rid}/lines/${lineId}/align-sequence`,
-      { start_ms: startMs },
+      endMs === undefined ? { start_ms: startMs } : { start_ms: startMs, end_ms: endMs },
     );
     applyUnits(pid, rid, response.units, response.line, response.issues);
     if (useApp.getState().pid !== pid || !response.units.length) return;
     const items = response.units.map((u) => ({ uid: u.unit_id, before: before.get(u.unit_id) ?? null, after: u.manual }));
     push({
       rid, uid: items[0].uid, before: items[0].before, after: items[0].after,
-      label: '一键对齐整行', items,
+      label: endMs === undefined ? '一键对齐整行' : '平均分配整行', items,
     });
-  }, '一键对齐失败'));
+  }, endMs === undefined ? '一键对齐失败' : '平均分配失败'));
 }
 
 /** Move a whole line: a start alone shifts it, a start and end stretch it (every unit locked); one undo step. */

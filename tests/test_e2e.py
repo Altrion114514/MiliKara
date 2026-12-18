@@ -207,6 +207,25 @@ def test_align_line_sequence_saves_non_overlapping_units_and_clears_overlap_issu
     assert saved is not None
     assert not any(i.code == "unit_overlap" for i in saved.issues)
 
+    # with end_ms the same endpoint spreads the units evenly across [start_ms, end_ms)
+    response = client.post(
+        f"/api/projects/{pid}/results/{result.id}/lines/{line_id}/align-sequence",
+        json={"start_ms": 3600, "end_ms": 4600},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [(u["start_ms"], u["end_ms"]) for u in body["units"]] == [
+        (3600, 3850), (3850, 4100), (4100, 4350), (4350, 4600),
+    ]
+    assert all(u["manual"]["note"] == "平均分配" for u in body["units"])
+    assert body["line"]["start_ms"] == 3600 and body["line"]["end_ms"] == 4600
+
+    bad = client.post(
+        f"/api/projects/{pid}/results/{result.id}/lines/{line_id}/align-sequence",
+        json={"start_ms": 3600, "end_ms": 3600},
+    )
+    assert bad.status_code == 400
+
 
 def test_local_rerun_is_partial_and_adoptable(tmp_path):
     from kara_align.project import edits

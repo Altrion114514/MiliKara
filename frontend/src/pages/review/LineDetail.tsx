@@ -73,6 +73,11 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
     setSequenceBusy(true);
     void alignLineSequence(stat.line.id, lineStart, result.id).finally(() => setSequenceBusy(false));
   };
+  const distributeLine = () => {
+    if (lineStart === null || lineEnd === null) return;
+    setSequenceBusy(true);
+    void alignLineSequence(stat.line.id, lineStart, result.id, lineEnd).finally(() => setSequenceBusy(false));
+  };
   const timedUnits = stat.units.filter((u) => u.start_ms !== null && u.end_ms !== null);
   const firstUnit = timedUnits.reduce<UnitTiming | null>(
     (first, u) => first === null || u.start_ms! < first.start_ms! ? u : first, null,
@@ -206,6 +211,19 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
                   一键对齐
                 </Button>
               </Tip>
+              <Tip content="把本行所有单元平均分到当前行首～行尾之间；适合各字时间差距过大（比如最后一个字占了大半行）时">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={distributeLine}
+                  loading={sequenceBusy}
+                  disabled={lineStart === null || lineEnd === null || lineEnd <= lineStart
+                    || stat.units.some((u) => u.start_ms === null || u.end_ms === null)}
+                  disabledReason="需要本行有有效时间，且行尾晚于行首"
+                >
+                  平均分配
+                </Button>
+              </Tip>
               <label className="flex items-center gap-1.5 text-muted">
                 <input
                   type="checkbox"
@@ -226,7 +244,7 @@ export function LineDetail({ stat, result, info, selUnitId, onRerun, onRerunReas
           </div>
           <span className="block text-xs text-subtle">
             行首/行尾默认只调整对应边界单元；勾选“平移”后会同步移动整行。输入或取播放头后，离开输入框即保存；播放头超出原区间时，边界单元保留原时长。
-            “一键对齐”会将首个单元起点对齐行首，后续单元保留原时长和停顿，并把重叠处改为相接；整行保存为人工时间，可用一次 ⌘Z / Ctrl+Z 撤销。单独的时间修改也可撤销。
+            “一键对齐”会将首个单元起点对齐行首，后续单元保留原时长和停顿，并把重叠处改为相接；“平均分配”会把本行所有单元平均分到当前行首～行尾之间（适合各字时间差距过大时）。整行保存为人工时间，可用一次 ⌘Z / Ctrl+Z 撤销。单独的时间修改也可撤销。
           </span>
         </div>
       )}

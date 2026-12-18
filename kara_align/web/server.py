@@ -273,6 +273,7 @@ class RetimeUnitsBody(RetimeBody):
 
 class AlignSequenceBody(BaseModel):
     start_ms: int
+    end_ms: Optional[int] = None  # with end_ms: spread all units evenly across [start_ms, end_ms)
 
 
 class LockBody(BaseModel):
@@ -2130,7 +2131,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         h = handle(pid)
         result_or_404(h, rid)
         try:
-            units = S.align_line_sequence(h, rid, lid, body.start_ms)
+            units = S.align_line_sequence(h, rid, lid, body.start_ms, body.end_ms)
         except S.ServiceError as e:
             raise HTTPException(400, str(e)) from e
         result = S.get_result(h, rid)
