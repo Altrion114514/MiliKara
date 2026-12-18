@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight, HardDrive, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import { cn, fmtBytes, fmtRelative } from '@/lib/format';
-import type { StorageInfo, StorageProject } from '@/lib/types';
+import type { StorageInfo, StorageModelItem, StorageProject, StorageStemSet } from '@/lib/types';
 import { deleteProject, loadProjects, run, toast } from '@/store/app';
 import { loadTasks } from '@/store/simple';
 import { Badge, Button, ConfirmButton, Dialog, IconButton, Spinner } from '@/components/ui';
@@ -20,6 +20,10 @@ const PART_COLOR: Record<keyof StorageProject['parts'], string> = {
 const LEFTOVER_LABEL: Record<string, string> = {
   upload: '已导入任务的上传副本', asset: '被替换的旧音频', folder: '没删干净的项目', deleted: '没删干净的项目',
 };
+const MODEL_CATEGORY_LABEL: Record<StorageModelItem['category'], string> = {
+  separation: '人声分离模型', asr: '听音识别模型（日语 ASR）', alignment: '对齐模型', other: '其他模型',
+};
+const MODEL_CATEGORY_ORDER: StorageModelItem['category'][] = ['separation', 'asr', 'alignment', 'other'];
 
 export async function loadStorage() {
   return api.get<StorageInfo>('/api/storage');
@@ -33,6 +37,7 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
   const [info, setInfo] = useState<StorageInfo | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [checkedModels, setCheckedModels] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const reload = useCallback(() => run(async () => setInfo(await loadStorage()), '读取占用空间失败'), []);
@@ -51,7 +56,7 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
 
   const clean = (body: { cache?: boolean; leftovers?: boolean }) =>
     act(body.cache ? 'cache' : 'leftovers', () => api.post<StorageInfo>('/api/storage/clean', body));
-  const cleanProject = (pid: string, body: { exports?: boolean | string[]; stems?: boolean }) =>
+  const cleanProject = (pid: string, body: { exports?: boolean | string[]; stems?: boolean | string[] }) =>
     act(`${pid}:${JSON.stringify(body)}`, () => api.post<StorageInfo>(`/api/projects/${pid}/storage/clean`, body));
   const removeProjects = (ids: string[]) => act('delete', async () => {
     const before = info?.projects.filter((p) => ids.includes(p.id)).reduce((s, p) => s + p.size, 0) ?? 0;
@@ -67,12 +72,31 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
     else toast('ok', `已删除 ${ids.length} 个项目，释放 ${fmtBytes(before)}`);
   });
 
+  const removeModels = (ids: string[]) => run(async () => {
+    setBusy('models');
+    try {
+      const r = await api.post<StorageInfo>('/api/storage/models/delete', { models: ids });
+      setInfo(r);
+      setCheckedModels(new Set());
+      freedToast(r);
+    } finally {
+      setBusy(null);
+    }
+  }, '删除模型失败');
+
   const toggle = (id: string) => setChecked((s) => {
     const n = new Set(s);
     if (n.has(id)) n.delete(id); else n.add(id);
     return n;
   });
+  const toggleModel = (id: string) => setCheckedModels((s) => {
+    const n = new Set(s);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
   const chosen = info?.projects.filter((p) => checked.has(p.id)) ?? [];
+  const modelItems = info?.models.items ?? [];
+  const chosenModels = modelItems.filter((m) => checkedModels.has(m.id));
   const total = info ? info.projects_size + info.cache.size + info.leftovers.size : 0;
 
   return (
@@ -96,7 +120,7 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
               <Legend color="bg-accent" label={`项目 ${info.projects.length} 个`} size={info.projects_size} />
               <Legend color="bg-info" label="缓存" size={info.cache.size} />
               <Legend color="bg-warn" label="残留文件" size={info.leftovers.size} />
-              {info.models.size > 0 && <span title={info.models.path ?? undefined}>另有模型 {fmtBytes(info.models.size)}（删掉需要重新下载，不在这里清理）</span>}
+              {info.models.size > 0 && <span title={info.models.path ?? undefined}>另有模型 {fmtBytes(info.models.size)}（在下方单独列出，可按需删除）</span>}
             </div>
           </section>
 
@@ -111,6 +135,61 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
                 ? Object.entries(info.leftovers.parts).map(([k, v]) => `${LEFTOVER_LABEL[k] ?? k} ${fmtBytes(v)}`).join(' · ') + '。已经不会再用到。'
                 : '已导入任务的上传副本、被替换的旧音频等，已经不会再用到。现在没有。'}
               onClean={() => clean({ leftovers: true })} />
+          </section>
+
+          <section className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-[13px] font-semibold">模型</h4>
+              <span className="text-xs text-muted">共 {fmtBytes(info.models.size)}</span>
+              {info.models.path && (
+                <span className="text-xs text-muted">· 位置 <code className="font-mono text-[11px] break-all">{info.models.path}</code></span>
+              )}
+              {chosenModels.length > 0 && (
+                <span className="ml-auto">
+                  <ConfirmButton size="xs" variant="danger" icon={<Trash2 className="size-3.5" />} loading={busy === 'models'}
+                    disabled={info.working} disabledReason="有任务或操作正在进行，完成后再删除模型"
+                    question={`删除所选 ${chosenModels.length} 个模型（${fmtBytes(chosenModels.reduce((s, m) => s + m.size, 0))}）？下次使用对应功能时需要重新下载。`}
+                    confirmLabel="删除" onConfirm={() => void removeModels(chosenModels.map((m) => m.id))}>
+                    删除所选 {chosenModels.length} 个
+                  </ConfirmButton>
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted">
+              人声分离模型在 <code className="font-mono">models/separation</code>，听音识别模型在 <code className="font-mono">models/asr</code>，对齐模型在 <code className="font-mono">models/alignment</code>。
+              删除后下次使用对应功能时会自动重新下载（国内网络下载慢或失败时，开启系统代理或设置 <code className="font-mono">HTTPS_PROXY</code> 后重试）。
+            </p>
+            {modelItems.length === 0 ? (
+              <p className="py-3 text-center text-[13px] text-muted">还没有模型</p>
+            ) : (
+              <div className="space-y-3">
+                {MODEL_CATEGORY_ORDER.map((cat) => {
+                  const group = modelItems.filter((m) => m.category === cat);
+                  if (group.length === 0) return null;
+                  return (
+                    <div key={cat}>
+                      <div className="mb-1 text-xs font-medium text-muted">{MODEL_CATEGORY_LABEL[cat]}</div>
+                      <ul className="divide-y divide-line rounded-xl border border-line">
+                        {group.map((item) => (
+                          <li key={item.id} className="flex items-start gap-3 px-3 py-2">
+                            {item.deletable ? (
+                              <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-[var(--color-accent)]"
+                                aria-label={`选择 ${item.label}`} checked={checkedModels.has(item.id)} disabled={info.working}
+                                onChange={() => toggleModel(item.id)} />
+                            ) : <span className="mt-0.5 size-4 shrink-0" />}
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13px] font-medium">{item.label}</div>
+                              <div className="mt-0.5 font-mono text-[11px] break-all text-subtle">{item.path}</div>
+                            </div>
+                            <span className="shrink-0 text-[13px] font-medium tabular">{fmtBytes(item.size)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           <section className="space-y-2">
@@ -145,12 +224,31 @@ export function StorageDialog({ open, onOpenChange }: { open: boolean; onOpenCha
   );
 }
 
+function stemRolesText(roles: StorageStemSet['roles']): string {
+  const v = roles.includes('vocals');
+  const i = roles.includes('instrumental');
+  return v && i ? '人声 + 伴奏' : v ? '人声' : i ? '伴奏' : '分轨';
+}
+
 function ProjectRow({ p, max, checked, onCheck, open, onOpen, busy, onClean, onDelete }: {
   p: StorageProject; max: number; checked: boolean; onCheck: () => void; open: boolean; onOpen: () => void; busy: string | null;
-  onClean: (body: { exports?: boolean | string[]; stems?: boolean }) => void; onDelete: () => void;
+  onClean: (body: { exports?: boolean | string[]; stems?: boolean | string[] }) => void; onDelete: () => void;
 }) {
+  const [checkedSets, setCheckedSets] = useState<Set<string>>(new Set());
   const parts = (Object.keys(PART_LABEL) as (keyof StorageProject['parts'])[]).filter((k) => p.parts[k] > 0);
   const locked = p.busy ? '有任务或操作正在处理这个项目，完成后再清理' : undefined;
+  const stemSets = p.stem_sets ?? [];
+  const chosenSets = stemSets.filter((s) => checkedSets.has(s.id));
+  const toggleSet = (id: string) => setCheckedSets((s) => {
+    const n = new Set(s);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
+  const deleteChosenSets = () => {
+    onClean({ stems: chosenSets.flatMap((s) => s.asset_ids) });
+    setCheckedSets(new Set());
+  };
+  const setBusyKey = (ids: string[] | true) => `${p.id}:${JSON.stringify({ stems: ids })}`;
   return (
     <li className="px-3 py-2.5">
       <div className="flex items-center gap-3">
@@ -174,10 +272,21 @@ function ProjectRow({ p, max, checked, onCheck, open, onOpen, busy, onClean, onD
               <span className={cn('size-2 shrink-0 rounded-full', PART_COLOR[k])} />
               <span>{PART_LABEL[k]}</span>
               <span className="text-muted tabular">{fmtBytes(p.parts[k])}</span>
-              <span className="ml-auto">
+              <span className="ml-auto flex items-center gap-1">
                 {k === 'stems' && p.stems && (
-                  <ConfirmButton size="xs" variant="ghost" disabled={!!locked} disabledReason={locked} loading={busy === `${p.id}:{"stems":true}`}
-                    question="删掉分轨？之后降低人声或重新对齐时要重新分离。" confirmLabel="删除" onConfirm={() => onClean({ stems: true })}>删除分轨</ConfirmButton>
+                  <>
+                    {chosenSets.length > 0 && (
+                      <ConfirmButton size="xs" variant="ghost" disabled={!!locked} disabledReason={locked}
+                        loading={busy === setBusyKey(chosenSets.flatMap((s) => s.asset_ids))}
+                        question={`删除所选 ${chosenSets.length} 组分轨（${fmtBytes(chosenSets.reduce((n, s) => n + s.size, 0))}）？之后需要时重新分离。`}
+                        confirmLabel="删除" onConfirm={deleteChosenSets}>删除所选 {chosenSets.length} 组</ConfirmButton>
+                    )}
+                    <ConfirmButton size="xs" variant="ghost" disabled={!!locked} disabledReason={locked} loading={busy === setBusyKey(true)}
+                      question={stemSets.length > 1 ? `删掉全部 ${stemSets.length} 组分轨？之后降低人声或重新对齐时要重新分离。` : '删掉分轨？之后降低人声或重新对齐时要重新分离。'}
+                      confirmLabel="删除" onConfirm={() => onClean({ stems: true })}>
+                      {stemSets.length > 1 ? '全部删除' : '删除分轨'}
+                    </ConfirmButton>
+                  </>
                 )}
                 {k === 'exports' && p.exports.length > 1 && (
                   <ConfirmButton size="xs" variant="ghost" disabled={!!locked} disabledReason={locked} loading={busy === `${p.id}:{"exports":true}`}
@@ -185,6 +294,23 @@ function ProjectRow({ p, max, checked, onCheck, open, onOpen, busy, onClean, onD
                 )}
                 {k === 'media' && <span className="text-xs text-subtle">删除项目时一起删除</span>}
               </span>
+              {k === 'stems' && stemSets.length > 0 && (
+                <ul className="w-full space-y-0.5 pl-4">
+                  {stemSets.map((s, i) => (
+                    <li key={s.id} className="flex items-center gap-2 text-xs">
+                      <input type="checkbox" className="size-3.5 shrink-0 accent-[var(--color-accent)]"
+                        aria-label={`选择分轨组 ${stemRolesText(s.roles)} ${i + 1}`} checked={checkedSets.has(s.id)} disabled={!!locked}
+                        onChange={() => toggleSet(s.id)} />
+                      <span>{stemRolesText(s.roles)}</span>
+                      {s.active && <Badge tone="ok">使用中</Badge>}
+                      <span className="text-muted">
+                        {s.kind === 'separation' ? '分离' : '导入'}{s.preset ? ` · ${s.preset}` : s.model ? ` · ${s.model}` : ''}
+                      </span>
+                      <span className="ml-auto text-muted tabular">{fmtBytes(s.size)}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
               {k === 'exports' && (
                 <ul className="w-full space-y-0.5 pl-4">
                   {p.exports.map((e) => (

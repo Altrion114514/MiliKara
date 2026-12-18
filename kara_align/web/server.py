@@ -285,12 +285,16 @@ class RestoreBody(BaseModel):
 
 class CleanProjectBody(BaseModel):
     exports: Union[bool, list[str]] = False  # all exported files, or the ones named
-    stems: bool = False
+    stems: Union[bool, list[str]] = False  # all stems, or specific stem asset ids
 
 
 class CleanBody(BaseModel):
     cache: bool = False
     leftovers: bool = False
+
+
+class CleanModelsBody(BaseModel):
+    models: list[str] = Field(min_length=1, max_length=100)
 
 
 class AdoptBody(BaseModel):
@@ -1066,6 +1070,17 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     def get_storage():
         return storage_view()
 
+    @app.post("/api/storage/models/delete")
+    def delete_storage_models(body: CleanModelsBody):
+        """Delete selected model files / folders (they are downloaded again when next needed)."""
+        from .. import storage
+
+        if any(j.status in ("queued", "running") for j in jm.list()) or \
+                any(t.status in ("preparing", "running") for t in tq.snapshot()):
+            raise HTTPException(409, "有任务或操作正在进行，它们可能正在使用模型；请等它们完成后再删除")
+        freed = storage.delete_models(body.models)
+        return {"freed": freed, **storage_view()}
+
     @app.post("/api/storage/clean")
     def clean_storage(body: CleanBody):
         """The cache (made again when needed) and / or leftovers (never needed again)."""
@@ -1091,8 +1106,10 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         freed = 0
         if body.exports:
             freed += storage.drop_exports(h, None if body.exports is True else body.exports)
-        if body.stems:
+        if body.stems is True:
             freed += storage.drop_stems(h)
+        elif isinstance(body.stems, list) and body.stems:
+            freed += storage.drop_stems(h, body.stems)
         return {"freed": freed, **storage_view()}
 
     @app.patch("/api/projects/{pid}")

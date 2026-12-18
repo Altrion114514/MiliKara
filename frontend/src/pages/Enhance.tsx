@@ -8,7 +8,7 @@
 
 import { ArrowRight, Bot, Languages, Loader2, Scissors } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { cn, fmtRelative } from '@/lib/format';
+import { cn, fmtRelative, progressFromMessage } from '@/lib/format';
 import { isSung } from '@/lib/types';
 import { resumeJobs, setStep, useApp, useJob, useProject, useView } from '@/store/app';
 import { useSimple } from '@/store/simple';
@@ -53,6 +53,14 @@ export function EnhancePage() {
 
   const lastRt = project.ai_roundtrips.at(-1);
   const stems = project.audio.filter((a) => a.role === 'vocals' || a.role === 'instrumental');
+  const stemGroups = Math.max(
+    stems.filter((a) => a.role === 'vocals').length,
+    stems.filter((a) => a.role === 'instrumental').length,
+  );
+  const stemRoles = [['vocals', '人声'], ['instrumental', '伴奏']]
+    .filter(([role]) => stems.some((a) => a.role === role))
+    .map(([, label]) => label)
+    .join(' + ');
   const sepRunning = !!sepJob && (sepJob.status === 'queued' || sepJob.status === 'running');
 
   const cards: { id: Task; icon: ReactNode; title: string; status: ReactNode; tone: Tone }[] = [
@@ -76,11 +84,11 @@ export function EnhancePage() {
     {
       id: 'separation', icon: <Scissors className="size-4" />, title: '人声分离',
       ...(sepRunning ? {
-        status: <span className="flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" />分离中 {Math.round((sepJob!.progress ?? 0) * 100)}%</span>,
+        status: <span className="flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" />分离中 {Math.round((progressFromMessage(sepJob!.message) ?? sepJob!.progress ?? 0) * 100)}%</span>,
         tone: 'accent' as Tone,
       } : sepJob?.status === 'failed' ? { status: '上次分离失败', tone: 'warn' as Tone }
         : outdated ? { status: '分轨来自更换前的原曲，需重新分离', tone: 'warn' as Tone }
-        : stems.length ? { status: `已有 ${stems.map((a) => (a.role === 'vocals' ? '人声' : '伴奏')).join(' + ')}`, tone: 'ok' as Tone }
+        : stems.length ? { status: `已有 ${stemGroups > 1 ? `${stemGroups} 组` : ''}${stemRoles}`, tone: 'ok' as Tone }
           : { status: info?.separation_available === false ? '未安装分离组件' : '未分离（可选）', tone: 'neutral' as Tone }),
     },
   ];

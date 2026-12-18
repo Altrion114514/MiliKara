@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { fmtBytes } from '@/lib/format';
-import type { StorageInfo, StorageProject } from '@/lib/types';
+import type { StorageInfo, StorageProject, StorageStemSet } from '@/lib/types';
 import { useApp } from '@/store/app';
 import { mockApi, renderUI } from '@/test/helpers';
 import { StorageDialog } from './StorageDialog';
@@ -71,6 +71,56 @@ describe('disk space', () => {
     await userEvent.click(within(dialog).getByRole('button', { name: '删除' }));
     await waitFor(() => expect(api.find('DELETE', '/api/projects/p1')).toHaveLength(1));
     await waitFor(() => expect(useApp.getState().toasts.map((t) => t.title)).toContain('已删除 1 个项目，释放 500 MB'));
+  });
+
+  it('lists each stem set in a project and deletes the chosen ones', async () => {
+    useApp.setState({ pid: null, toasts: [] });
+    const sets: StorageStemSet[] = [
+      { id: 'a2+i2', asset_ids: ['a2', 'i2'], roles: ['vocals', 'instrumental'], size: 60 * MB, active: true, kind: 'separation', preset: 'karaoke-roformer', model: null },
+      { id: 'a1+i1', asset_ids: ['a1', 'i1'], roles: ['vocals', 'instrumental'], size: 40 * MB, active: false, kind: 'separation', preset: 'melband-roformer', model: null },
+    ];
+    const p = project('p1', 'わたぐも', { stem_sets: sets });
+    const state = info({ projects: [p], projects_size: p.size });
+    const api = mockApi({
+      'GET /api/storage': () => state,
+      'POST /api/projects/p1/storage/clean': () => ({ ...state, freed: 40 * MB }),
+    });
+    renderUI(<StorageDialog open onOpenChange={() => undefined} />);
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.click(await within(dialog).findByRole('button', { name: /わたぐも/ }));
+    expect(within(dialog).getAllByText('人声 + 伴奏')).toHaveLength(2);
+    expect(within(dialog).getAllByText('使用中')).toHaveLength(1);
+    expect(within(dialog).getByText('分离 · karaoke-roformer')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole('checkbox', { name: /选择分轨组 人声 \+ 伴奏 2/ }));
+    await userEvent.click(within(dialog).getByRole('button', { name: '删除所选 1 组' }));
+    await userEvent.click(within(dialog).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(api.find('POST', '/api/projects/p1/storage/clean')[0]?.body).toEqual({ stems: ['a1', 'i1'] }));
+  });
+
+  it('lists each model with its location and deletes the selected ones', async () => {
+    useApp.setState({ pid: null, toasts: [] });
+    const items = [
+      { id: 'separation/kc.ckpt', category: 'separation' as const, label: '卡拉OK RoFormer（karaoke-roformer）', path: '/app/models/separation/kc.ckpt', size: 900 * MB, deletable: true },
+      { id: 'asr/models--kana', category: 'asr' as const, label: 'Kana Whisper（kana-whisper）', path: '/app/models/asr/models--kana', size: 600 * MB, deletable: true },
+    ];
+    const api = mockApi({
+      'GET /api/storage': () => info({ models: { size: 1500 * MB, path: '/app/models', items } }),
+      'POST /api/storage/models/delete': (c) => ({
+        ...info({ models: { size: 900 * MB, path: '/app/models', items: items.filter((i) => !c.body.models.includes(i.id)) } }),
+        freed: 600 * MB,
+      }),
+    });
+    renderUI(<StorageDialog open onOpenChange={() => undefined} />);
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('人声分离模型')).toBeInTheDocument();
+    expect(within(dialog).getByText('听音识别模型（日语 ASR）')).toBeInTheDocument();
+    expect(within(dialog).getByText('/app/models/separation/kc.ckpt')).toBeInTheDocument();
+    expect(within(dialog).getByText('/app/models/asr/models--kana')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole('checkbox', { name: /选择 Kana Whisper/ }));
+    await userEvent.click(within(dialog).getByRole('button', { name: /删除所选 1 个/ }));
+    await userEvent.click(within(dialog).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(api.find('POST', '/api/storage/models/delete')[0]?.body).toEqual({ models: ['asr/models--kana'] }));
+    await waitFor(() => expect(within(dialog).queryByText('Kana Whisper（kana-whisper）')).toBeNull());
   });
 
   it('the cache waits while something runs', async () => {

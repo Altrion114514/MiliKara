@@ -7,7 +7,7 @@ import {
   Loader2, Music2, Play, RotateCcw, Settings2, Sparkles, Trash2, X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { cn, fmtRelative } from '@/lib/format';
+import { cn, fmtRelative, progressFromMessage } from '@/lib/format';
 import { errorHint } from '@/lib/errorHints';
 import { DiagnosticsButton } from '@/components/DiagnosticsButton';
 import type { Mode, PipelineStage, PipelineTask, TaskStyleOptions } from '@/lib/types';
@@ -520,12 +520,15 @@ function TaskRow({ task: t, ahead, onCalibrate, onAudioReadings }: {
       ) : (
         <>
           {t.status === 'queued' && <div className="mt-2 text-xs text-muted">{ahead ? `已确认，排队中（前面还有 ${ahead} 个任务）` : '即将继续'}</div>}
-          {t.status === 'running' && (
-            <div className="mt-3 flex items-center gap-3">
-              <Progress value={t.progress} className="flex-1" />
-              <span className="tabular w-10 text-right text-xs text-muted">{Math.round(t.progress * 100)}%</span>
-            </div>
-          )}
+          {t.status === 'running' && (() => {
+            const p = progressFromMessage(t.message) ?? t.progress;
+            return (
+              <div className="mt-3 flex items-center gap-3">
+                <Progress value={p} className="flex-1" />
+                <span className="tabular w-10 text-right text-xs text-muted">{Math.round(p * 100)}%</span>
+              </div>
+            );
+          })()}
           {folded ? (
             <button className="focus-ring mt-2 flex items-center gap-1 rounded text-xs text-muted hover:text-fg" onClick={() => setDetails(true)} aria-expanded={false}>
               <ChevronRight className="size-3.5" />处理详情（{t.stages.filter((s) => s.status === 'done').length} 步完成{hidden ? ` · ${hidden} 条说明` : ''}）

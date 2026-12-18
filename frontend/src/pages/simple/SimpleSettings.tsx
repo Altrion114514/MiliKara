@@ -157,6 +157,19 @@ export function SimpleSettings() {
                           options={[{ value: 'auto', label: '自动（GPU / MPS）' }, { value: 'cpu', label: '仅 CPU' }]} />
                       </Group>
                     </div>
+                    {(() => {
+                      const chosen = info?.separation_presets.find((p) => p.name === s.separation_preset);
+                      if (chosen?.downloaded !== false) return null;
+                      return (
+                        <Callout tone="warn" title="首次使用需要下载这个模型">
+                          「{chosen.name}」还没下载到本机{chosen.download_mb ? `（约 ${fmtBytes(chosen.download_mb * 1024 * 1024)}）` : ''}，第一次制作时会从 GitHub 下载。
+                          下载慢或失败时，请开启系统代理（或设置环境变量 <code>HTTPS_PROXY</code>）后重试；下载完成后会保存在本机。
+                        </Callout>
+                      );
+                    })()}
+                    <p className="text-xs text-muted">
+                      首次使用某个模型时需要从 GitHub 下载（约 51 MB–1.6 GB）；下载慢或失败时，请先开启系统代理，或设置环境变量 <code>HTTPS_PROXY</code> 后重试。已下载的模型会保存在本机，以后不用再下。
+                    </p>
                     <div className="overflow-hidden rounded-lg border border-line text-xs">
                       <table className="w-full text-left">
                         <thead>
@@ -205,6 +218,10 @@ export function SimpleSettings() {
                           <tr>
                             <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer-hi</td>
                             <td className="px-3 py-1.5">保留和声 + 高音增强：降 3 个半音分离再还原，不做二次清理（和声不会被误剥）</td>
+                          </tr>
+                          <tr>
+                            <td className="px-3 py-1.5 font-medium whitespace-nowrap text-fg">karaoke-roformer-keepchorus</td>
+                            <td className="px-3 py-1.5">完整保留合唱 / 和声：伴奏取 原曲−人声 残差，适合男女合唱等和声重要的歌；主唱没抓干净的部分也会留在伴奏里</td>
                           </tr>
                         </tbody>
                       </table>

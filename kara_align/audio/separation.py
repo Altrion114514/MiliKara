@@ -246,6 +246,8 @@ def models_dir() -> Path:
 
 # tqdm progress lines of the separator, e.g. " 45%|████      | 12/27"
 _PCT_RE = re.compile(r"(\d{1,3})%\|")
+# model weight download lines from kara_align.audio.model_download, e.g. "下载 model.ckpt: 42% (400 MB/1.72 GB)"
+_DL_RE = re.compile(r"下载 .*?:\s*(\d{1,3})%\s*\(([^)]*)\)")
 
 _CHILD_SCRIPT = r"""
 import json, sys
@@ -276,6 +278,15 @@ else:
         elif dev != "cuda":  # the separator runs on "cuda", the current device
             torch.cuda.set_device(torch.device(dev))
 from audio_separator.separator import Separator
+from kara_align.audio.model_download import download_file_resumable
+
+
+def _resumable_download(self, url, output_path):
+    return download_file_resumable(url, output_path)
+
+
+# the separator's own downloader has no retries or resume and leaves truncated files in place
+Separator.download_file_if_not_exists = _resumable_download
 sep = Separator(output_dir=args["out_dir"], output_format="WAV", sample_rate=args["sample_rate"],
                 normalization_threshold=args.get("normalization", 0.9), model_file_dir=args["model_dir"])
 sep.load_model(model_filename=args["model_filename"])
@@ -324,6 +335,7 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
     out_chunks: list[str] = []
     err_tail: list[str] = []
     pct = {"value": None}
+    dl = {"value": None, "detail": ""}
     # when the child last wrote anything (its progress bar moves with every chunk it separates): a slow
     # computer is waited for as long as it takes, only a child that has gone quiet for stall_s is stopped
     alive = {"t": time.monotonic()}
@@ -343,9 +355,18 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
         for data in iter(lambda: raw.read1(4096), b""):
             alive["t"] = time.monotonic()
             buf = (buf + dec.decode(data))[-8192:]
-            found = _PCT_RE.findall(buf[-1024:])
-            if found:
-                pct["value"] = int(found[-1])
+            tail = buf[-4096:]
+            pct_hits = list(_PCT_RE.finditer(tail))
+            dl_hits = list(_DL_RE.finditer(tail))
+            pct_end = pct_hits[-1].end() if pct_hits else -1
+            dl_end = dl_hits[-1].end() if dl_hits else -1
+            if pct_end > dl_end:
+                pct["value"] = int(pct_hits[-1].group(1))
+                dl["value"] = None
+            elif dl_end > -1:
+                dl["value"] = int(dl_hits[-1].group(1))
+                dl["detail"] = dl_hits[-1].group(2)
+                pct["value"] = None
         err_tail.append(buf)
 
     readers = [threading.Thread(target=_drain_out, daemon=True), threading.Thread(target=_drain_err, daemon=True)]
@@ -365,7 +386,11 @@ def _run_child(args: dict, cancel, progress: Optional[Callable[[float, str], Non
                 raise SeparationError(f"{label}已经 {max(1, int(stall_s // 60))} 分钟没有任何进展，已停止"
                                       "（可以把分离设备改为 CPU 后重试）")
             if progress:
-                if pct["value"] is not None:
+                if dl["value"] is not None:
+                    detail = f"（{dl['detail']}）" if dl["detail"] else ""
+                    progress(frac_base + frac_span * (0.02 + 0.08 * dl["value"] / 100.0),
+                             f"下载分离模型 {dl['value']}%{detail}")
+                elif pct["value"] is not None:
                     progress(frac_base + frac_span * (0.1 + 0.8 * pct["value"] / 100.0),
                              f"{label}中 {pct['value']}%")
                 else:
@@ -572,5 +597,44 @@ def _signal(proc: subprocess.Popen, which: str) -> None:
     kill_tree(proc, force=which != "TERM")
 
 
+# approximate download size in MiB, for reminding before a first use
+_PRESET_DOWNLOAD_MB: dict[str, int] = {
+    "melband-roformer": 961, "karaoke-roformer": 871, "bs-roformer": 610, "mdx-fast": 64,
+    "demucs-htdemucs": 320, "mdx23c-instvoc": 51, "kim-vocal-2": 64,
+    "instvoc-duality-v2": 1639, "melband-roformer-hi": 1012, "karaoke-roformer-hi": 871,
+    "karaoke-roformer-keepchorus": 871,
+}
+
+
+def is_preset_downloaded(p: SeparationPreset, directory: Optional[Path] = None) -> bool:
+    """Whether the model weights this preset needs are already on disk."""
+    d = directory or models_dir()
+
+    def present(name: Optional[str]) -> bool:
+        if not name:
+            return True
+        try:
+            return (d / name).stat().st_size > 0
+        except OSError:
+            return False
+
+    if p.model_filename == "htdemucs_ft.yaml":
+        # Demucs downloads its weights as <id>.th files listed in the yaml
+        try:
+            ids = re.findall(r"[0-9a-f]{8}", (d / p.model_filename).read_text(encoding="utf-8"))
+        except OSError:
+            return False
+        return bool(ids) and all(
+            any(f.is_file() and f.stat().st_size > 0 for f in d.glob(f"{i}*.th")) for i in ids)
+    return present(p.model_filename) and present(p.cleanup_model_filename)
+
+
 def preset_dicts() -> list[dict]:
-    return [asdict(p) for p in PRESETS]
+    d = models_dir()
+    out = []
+    for p in PRESETS:
+        item = asdict(p)
+        item["downloaded"] = is_preset_downloaded(p, d)
+        item["download_mb"] = _PRESET_DOWNLOAD_MB.get(p.name)
+        out.append(item)
+    return out

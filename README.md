@@ -116,6 +116,49 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 <details>
 <summary>展开查看各批次更新记录与界面截图</summary>
 
+### Nagimagi's PR 第07批改动（2026-12-19）
+
+- **重新选择分轨后播放器立即刷新**（`player.ts`、`StudioDock.tsx`）：在「注音与分离 → 人声分离」点另一条分轨的「使用这条」后，底部播放器和波形马上切到新分轨，播放停止、进度归零，不再沿用旧分轨的位置。
+- **现有分轨信息更清楚**（`Enhance.tsx`、`Separation.tsx`）：人声分离页签不再重复显示多条「人声+伴奏+人声+伴奏…」，单组显示「已有 人声 + 伴奏」，多组显示「已有 N 组人声 + 伴奏」；局部二次分离的分轨会显示当时使用的模型预设（如 `kim-vocal-2（MDX-Net）`），方便下次参考。
+- **模型下载更稳、进度可见**（`model_download.py`、`separation.py`、`format.ts`）：分离模型改为多连接并行下载，可断点续传并能识别下载不完整的损坏模型；下载百分比会同步显示在任务进度里，不再长时间卡在很低的百分比。
+- **未下载模型与代理提醒**（`LineReseparate.tsx`、`Separation.tsx`、`SimpleSettings.tsx`）：会标出哪些模型还需要下载以及大概多大；选中未下载模型时会提醒开启系统代理（或设置 `HTTPS_PROXY`），并可展开对比各模型的特点与适用场景；刷新页面后不再残留上一次二次分离的失败提示。
+- **存储空间可按模型 / 分轨清理**（`storage.py`、`server.py`、`StorageDialog.tsx`）：单独列出人声分离、听音识别、对齐等模型的位置和大小，可勾选删除；展开项目后可按组查看并单独勾选删除某几对人声 + 伴奏分轨。
+
+<details>
+<summary>截图（5 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/separation-stem-groups.png" alt="注音与分离：人声分离页签显示已有 3 组人声 + 伴奏" width="720">
+  <br>
+  <sub>人声分离页签用「已有 3 组人声 + 伴奏」概括现有分轨</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/local-reseparation-model.png" alt="现有分轨：局部二次分离分轨显示使用的模型预设 kim-vocal-2（MDX-Net）" width="720">
+  <br>
+  <sub>局部二次分离的分轨显示当时使用的模型预设</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/reseparate-model-guide.png" alt="人工检查二次分离：未下载模型提醒需要代理，并可展开查看各模型特点" width="720">
+  <br>
+  <sub>二次分离选择模型：未下载提醒、代理说明与各模型特点对比</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/storage-models.png" alt="存储空间：单独列出各个人声分离、听音识别、对齐模型及大小，可勾选删除" width="560">
+  <br>
+  <sub>存储空间单独列出模型位置与大小，可按需勾选删除</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/storage-stem-sets.png" alt="存储空间项目分轨：按组列出人声 + 伴奏分轨并可单独删除" width="560">
+  <br>
+  <sub>展开项目后按组列出人声 + 伴奏分轨，可单独勾选删除</sub>
+</p>
+
+</details>
+
 ### Nagimagi's PR 第06批改动（2026-12-17）
 
 - **独立「工具箱」页面**：极简模式和详细模式都能直接打开。支持粘贴链接下载视频（MP4）或提取音频（MP3，限 1 小时内单条视频），也支持把网易云 `.ncm` 文件批量转存到指定文件夹；点“浏览”会直接弹出系统的选文件夹窗口。

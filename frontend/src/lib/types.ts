@@ -438,13 +438,32 @@ export interface ProjectView {
 export interface ProjectListItem { id: string; name: string; mode: Mode; updated: string; /** bytes of the project's folder */ size?: number }
 
 /** GET /api/storage: what MiliKara keeps on disk (bytes). */
+export interface StorageStemSet {
+  id: string;
+  asset_ids: string[];
+  roles: ('vocals' | 'instrumental')[];
+  size: number;
+  active: boolean;
+  kind: string;
+  preset: string | null;
+  model: string | null;
+}
 export interface StorageProject extends ProjectListItem {
   size: number;
   parts: { media: number; stems: number; background: number; exports: number; unused: number; other: number };
   exports: { filename: string; size: number; modified: number }[];
   stems: boolean;
+  stem_sets?: StorageStemSet[];
   /** a task or operation is working on it: nothing can be deleted meanwhile */
   busy: boolean;
+}
+export interface StorageModelItem {
+  id: string;
+  category: 'separation' | 'asr' | 'alignment' | 'other';
+  label: string;
+  path: string;
+  size: number;
+  deletable: boolean;
 }
 export interface StorageInfo {
   root: string;
@@ -452,7 +471,7 @@ export interface StorageInfo {
   projects: StorageProject[];
   projects_size: number;
   cache: { size: number; parts: Record<string, number> };
-  models: { size: number; path: string | null };
+  models: { size: number; path: string | null; items?: StorageModelItem[] };
   leftovers: { size: number; parts: Partial<Record<'asset' | 'upload' | 'folder' | 'deleted', number>> };
   /** something is running (the cache cannot be cleared) */
   working: boolean;
@@ -545,7 +564,7 @@ export interface AudioReadingOutput {
 export interface Info {
   version: string;
   backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
-  separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string }[];
+  separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string; downloaded?: boolean; download_mb?: number | null }[];
   separation_available: boolean;
   asr_presets?: AsrPresetInfo[];
   export_formats: Record<string, { filename: string; description: string }>;

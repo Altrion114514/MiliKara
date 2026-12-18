@@ -75,28 +75,31 @@ class Player {
   }
 
   /**
-   * Follow the project's audio assets.  Another project (or a replaced
-   * original) stops playback and resets position and loop; only the buffers
-   * the current source needs are decoded.
+   * Follow the project's audio assets.  Another project, a replaced original or
+   * choosing another stem for a role stops playback and resets position and loop;
+   * only the buffers the current source needs are decoded.
    */
   async syncAssets(pid: string, pv: ProjectView) {
     const wanted: Partial<Record<Role, string>> = {};
     const durations: Partial<Record<Role, number>> = {};
     const versions: Partial<Record<Role, string>> = {};
     for (const role of ROLES) {
-      const a = pv.project.audio.find((x) => x.role === role);
       const v = pv.view.audio[role];
+      const a = pv.project.audio.find((x) => x.id === v?.asset_id)
+        ?? pv.project.audio.find((x) => x.role === role && x.active)
+        ?? pv.project.audio.find((x) => x.role === role);
       if (a && v?.available && !v.outdated) {
         wanted[role] = a.id;
         durations[role] = v.duration_ms || a.duration_ms;
         if (v.keep_vocal_hash) versions[role] = v.keep_vocal_hash;
       }
     }
+    const changed = ROLES.some((role) => wanted[role] !== this.assets[role]);
     if (pid !== this.pid) {
       this.reset();
       this.pid = pid;
-    } else if (this.assets.original && wanted.original !== this.assets.original) {
-      // the original was replaced: the old position and loop mean nothing any more
+    } else if (changed) {
+      // the original or one of the active stems was replaced / switched: start from the beginning
       this.stopNodes();
       this.playing = false;
       this.pendingPlay = null;

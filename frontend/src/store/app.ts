@@ -456,6 +456,18 @@ export function useJob(kind: string): Job | null {
   return useApp((s) => latest(s, kind));
 }
 
+/** The latest job of a kind from this page session — terminal jobs restored after a reload are not shown. */
+export function useSessionJob(kind: string): Job | null {
+  return useApp((s) => {
+    let best: Job | null = null;
+    for (const j of Object.values(s.jobs)) {
+      if (j.kind !== kind || j.project_id !== s.pid) continue;
+      if (!best || j.created > best.created) best = j;
+    }
+    return best;
+  });
+}
+
 /** Succeeded jobs of these kinds on the open project, newest first (e.g. recent exports). */
 export function useFinishedJobs(kinds: string[]): Job[] {
   const history = useApp((s) => s.jobHistory);

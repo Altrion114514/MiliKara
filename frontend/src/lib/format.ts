@@ -120,3 +120,9 @@ export const hasLatin = (s: string) => /[A-Za-zＡ-Ｚａ-ｚ\u00C0-\u00D6\u00D8
 /** Whether ``s`` consists only of Japanese kana and long-vowel marks. */
 export const isKanaText = (s: string) =>
   s.length > 0 && /^[\u3041-\u3096\u3099\u309a\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ffー〜～]+[~]*$/.test(s);
+
+/** Percent (0..1) from a "下载分离模型 42%（…）" progress message, when it carries its own progress. */
+export function progressFromMessage(message: string | null | undefined): number | null {
+  const m = /下载分离模型\s+(\d{1,3})%/.exec(message ?? '');
+  return m ? Math.min(100, Number(m[1])) / 100 : null;
+}

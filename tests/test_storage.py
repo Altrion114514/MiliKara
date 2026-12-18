@@ -61,6 +61,27 @@ def test_sizes_and_cleaning_a_project(tmp_path, monkeypatch):
     assert r["projects"][0]["parts"]["stems"] == 0 and not r["projects"][0]["stems"]
 
 
+def test_stem_sets_are_listed_and_deleted_individually(tmp_path, monkeypatch):
+    c, ws, h = _setup(tmp_path, monkeypatch)
+    S.add_audio(h, _wav(tmp_path / "v2.wav", seed=3), "vocals")
+    S.add_audio(h, _wav(tmp_path / "i2.wav", seed=4), "instrumental")
+    p = c.get("/api/storage").json()["projects"][0]
+    sets = p["stem_sets"]
+    assert len(sets) == 2
+    assert sets[0]["active"] and not sets[1]["active"]  # the newer pair is in use
+    assert sets[0]["roles"] == ["vocals", "instrumental"]
+    assert all(s["size"] > 0 and s["kind"] in ("upload", "import", "separation") for s in sets)
+    assert sum(s["size"] for s in sets) == p["parts"]["stems"]
+
+    older = sets[1]
+    r = c.post(f"/api/projects/{h.project.id}/storage/clean", json={"stems": older["asset_ids"]}).json()
+    assert r["freed"] == older["size"]
+    left = r["projects"][0]["stem_sets"]
+    assert len(left) == 1 and left[0]["active"] and left[0]["asset_ids"] == sets[0]["asset_ids"]
+    assert sorted(a.role for a in ws.get(h.project.id).project.audio) == ["instrumental", "original", "vocals"]
+    assert r["projects"][0]["parts"]["stems"] == sets[0]["size"]
+
+
 def test_a_busy_project_is_left_alone(tmp_path, monkeypatch):
     c, ws, h = _setup(tmp_path, monkeypatch)
     jm = c.app.state.jobs
@@ -109,6 +130,78 @@ def test_leftovers_and_cache(tmp_path, monkeypatch):
     assert r["freed"] >= 1300 + 400 and r["leftovers"]["size"] == 0 and r["cache"]["size"] == 0
     assert not stray.exists() and fresh.exists() and not orphan.exists() and not upload.exists()
     assert (h.dir / "project.json").exists() and len(ws.get(h.project.id).project.audio) == 3
+
+
+def test_models_are_listed_separately_and_can_be_deleted(tmp_path, monkeypatch):
+    c, ws, h = _setup(tmp_path, monkeypatch)
+    root = tmp_path / "models"
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(root))
+    sep = root / "separation"
+    sep.mkdir(parents=True)
+    duality = sep / "melband_roformer_instvox_duality_v2.ckpt"
+    duality.write_bytes(b"d" * 500)
+    (sep / "config_melbandroformer_instvoc_duality.yaml").write_bytes(b"c" * 20)
+    (sep / "download_checks.json").write_bytes(b"{}")
+    (sep / "partial-model.ckpt.part").write_bytes(b"p" * 100)
+    (sep / "partial-model.ckpt.part.json").write_text("{}")
+    karaoke = sep / "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
+    karaoke.write_bytes(b"k" * 300)
+    (sep / "htdemucs_ft.yaml").write_text("models: ['aaaaaaaa', 'bbbbbbbb']")
+    (sep / "aaaaaaaa-bbbbbbbb.th").write_bytes(b"t" * 50)
+    (sep / "bbbbbbbb-cccccccc.th").write_bytes(b"t" * 60)
+    asr = root / "asr" / "models--sbintuitions--kana-whisper" / "snapshots" / "x"
+    asr.mkdir(parents=True)
+    (asr / "model.bin").write_bytes(b"a" * 400)
+    align = root / "alignment" / "models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn"
+    align.mkdir(parents=True)
+    (align / "weights.bin").write_bytes(b"m" * 200)
+
+    st = c.get("/api/storage").json()["models"]
+    items = st["items"]
+    ids = {i["id"]: i for i in items}
+    assert st["path"] == str(root)
+    dual = ids["separation/melband_roformer_instvox_duality_v2.ckpt"]
+    assert dual["category"] == "separation" and dual["path"].endswith(duality.name) and dual["size"] == 520
+    assert ids["separation/mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"]["size"] == 300
+    assert ids["separation/demucs-htdemucs"]["size"] >= 110
+    partial_id = next(k for k in ids if k.startswith("separation/partial/"))
+    assert "未完成的下载" in ids[partial_id]["label"] and ids[partial_id]["size"] == 102
+    kana = ids["asr/models--sbintuitions--kana-whisper"]
+    assert kana["category"] == "asr" and "Kana Whisper" in kana["label"] and kana["size"] == 400
+    mms = ids["alignment/models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn"]
+    assert mms["category"] == "alignment" and mms["size"] == 200
+
+    r = c.post("/api/storage/models/delete", json={"models": [
+        "separation/melband_roformer_instvox_duality_v2.ckpt",
+        "asr/models--sbintuitions--kana-whisper",
+    ]}).json()
+    assert r["freed"] == 520 + 400
+    assert not duality.exists() and not (sep / "config_melbandroformer_instvoc_duality.yaml").exists()
+    assert not (root / "asr" / "models--sbintuitions--kana-whisper").exists()
+    assert karaoke.exists() and align.exists()
+    remaining = {i["id"] for i in r["models"]["items"]}
+    assert "separation/melband_roformer_instvox_duality_v2.ckpt" not in remaining
+    r2 = c.post("/api/storage/models/delete", json={"models": [partial_id, "no/such/model"]}).json()
+    assert r2["freed"] == 102
+    assert not (sep / "partial-model.ckpt.part").exists()
+    assert c.post("/api/storage/models/delete", json={"models": []}).status_code == 422
+
+
+def test_deleting_models_is_refused_while_busy(tmp_path, monkeypatch):
+    c, ws, h = _setup(tmp_path, monkeypatch)
+    root = tmp_path / "models"
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(root))
+    f = root / "asr" / "models--x--y" / "m.bin"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"x")
+    import threading
+    go = threading.Event()
+    c.app.state.jobs.submit("burn", lambda job: go.wait(5), project_id=h.project.id, heavy=False)
+    try:
+        r = c.post("/api/storage/models/delete", json={"models": ["asr/models--x--y"]})
+        assert r.status_code == 409 and f.exists()
+    finally:
+        go.set()
 
 
 def test_deleting_a_project_drops_its_cache(tmp_path, monkeypatch):

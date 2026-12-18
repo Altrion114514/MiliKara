@@ -123,6 +123,26 @@ describe('player decoding and project switches (F-M7 / F-M10)', () => {
     expect(player.loop).toEqual({ on: false, start: null, end: null });
   });
 
+  it('choosing another stem switches the buffer to it and clears the playhead', async () => {
+    const pv = fixturePV();
+    const api = await loadPlayer(pv);
+    await act(async () => { player.setSource('vocals'); await tick(20); });
+    player.setLoop(1000, 2000);
+    player.play(1500);
+    expect(player.playing).toBe(true);
+    const switched = structuredClone(pv);
+    const oldVoc = switched.project.audio.find((a) => a.role === 'vocals')!;
+    oldVoc.active = false;
+    const newVoc = { ...structuredClone(oldVoc), id: 'new-vocals', active: true };
+    switched.project.audio.push(newVoc);
+    switched.view.audio.vocals = { ...switched.view.audio.vocals!, asset_id: 'new-vocals' };
+    await act(async () => { await player.syncAssets(pv.project.id, switched); });
+    expect(player.playing).toBe(false);
+    expect(player.offsetMs).toBe(0);
+    expect(player.loop).toEqual({ on: false, start: null, end: null });
+    expect(api.find('GET', '/audio/new-vocals/playback.wav')).toHaveLength(1);
+  });
+
   it('outdated stems are not offered', async () => {
     const pv = fixturePV();
     pv.view.audio.vocals = { ...pv.view.audio.vocals!, available: false, outdated: true };

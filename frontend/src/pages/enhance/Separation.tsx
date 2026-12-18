@@ -4,7 +4,7 @@
 import { AudioLines, Check, Cpu, Scissors, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '@/lib/api';
-import { cn, fmtMs, ROLE_LABEL } from '@/lib/format';
+import { cn, fmtBytes, fmtMs, progressFromMessage, ROLE_LABEL } from '@/lib/format';
 import type { AudioAsset, Job } from '@/lib/types';
 import { cancelJob, isOpenProject, ppath, refreshProject, run, trackJob, useApp, useJob, useProject } from '@/store/app';
 import { Badge, Button, Callout, Card, CardBody, CardHeader, ConfirmButton, Progress, Segmented } from '@/components/ui';
@@ -19,6 +19,7 @@ export function SeparationCard() {
   const presets = info?.separation_presets ?? [];
   const [preset, setPreset] = useState(
     presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
+  const selectedPreset = presets.find((p) => p.name === preset);
   const [device, setDevice] = useState<'auto' | 'cpu'>('auto');
   const hasOriginal = project.audio.some((a) => a.role === 'original');
   const origSha = project.audio.find((a) => a.role === 'original')?.sha256;
@@ -86,6 +87,7 @@ export function SeparationCard() {
                   <Cpu className={cn('size-4', on ? 'text-accent' : 'text-muted')} />
                   <span className="text-[13px] font-semibold">{p.name}</span>
                   <Badge tone="neutral">{p.architecture}</Badge>
+                  {p.downloaded === false && <Badge tone="warn">需下载{p.download_mb ? `约 ${fmtBytes(p.download_mb * 1024 * 1024)}` : ''}</Badge>}
                   {on && <Check className="ml-auto size-4 text-accent" />}
                 </div>
                 <p className="mt-1.5 text-xs leading-5 text-muted">{p.notes}</p>
@@ -96,6 +98,13 @@ export function SeparationCard() {
           })}
         </div>
 
+        {selectedPreset?.downloaded === false && (
+          <Callout tone="warn" title="首次使用需要下载这个模型">
+            「{selectedPreset.name}」的模型还没下载到本机{selectedPreset.download_mb ? `（约 ${fmtBytes(selectedPreset.download_mb * 1024 * 1024)}）` : ''}，需要从 GitHub 下载。
+            下载慢或失败时，请开启系统代理（或设置环境变量 <code>HTTPS_PROXY</code>）后重试；下载完成后会保存在本机，以后不用再下。
+          </Callout>
+        )}
+
         {job && <JobStatus job={job} />}
 
         <div>
@@ -105,7 +114,7 @@ export function SeparationCard() {
           ) : (
             <>
               <div className="grid gap-3 sm:grid-cols-2">
-                {stems.map((a) => <StemTile key={a.id} asset={a}
+                {stems.map((a) => <StemTile key={a.id} asset={a} presets={presets}
                   outdated={!!a.source.parent_sha256 && a.source.parent_sha256 !== origSha} />)}
               </div>
               <p className="mt-2 text-[11px] leading-4 text-subtle">
@@ -123,6 +132,7 @@ function JobStatus({ job, title = '分离任务', progressLabel = '人声分离�
   job: Job; title?: string; progressLabel?: string;
 }) {
   const live = job.status === 'queued' || job.status === 'running';
+  const shownProgress = progressFromMessage(job.message) ?? job.progress;
   return (
     <div className={cn('rounded-xl border px-4 py-3', job.status === 'failed' ? 'border-danger/40 bg-danger-soft' : 'border-line bg-surface-2/60')}>
       <div className="flex items-center gap-2 text-[13px]">
@@ -130,7 +140,7 @@ function JobStatus({ job, title = '分离任务', progressLabel = '人声分离�
         <Badge tone={{ queued: 'neutral', running: 'accent', succeeded: 'ok', failed: 'danger', cancelled: 'neutral' }[job.status] as any}>
           {{ queued: '排队中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消' }[job.status]}
         </Badge>
-        {live && <span className="tabular text-xs text-muted">{Math.round(job.progress * 100)}%</span>}
+        {live && <span className="tabular text-xs text-muted">{Math.round(shownProgress * 100)}%</span>}
         {live && (
           <span className="ml-auto">
             <ConfirmButton size="xs" variant="ghost" icon={<X className="size-3.5" />} question="取消分离？已完成的部分会丢弃"
@@ -138,7 +148,7 @@ function JobStatus({ job, title = '分离任务', progressLabel = '人声分离�
           </span>
         )}
       </div>
-      {live && <Progress value={job.progress} className="mt-2" label={progressLabel} />}
+      {live && <Progress value={shownProgress} className="mt-2" label={progressLabel} />}
       <div className={cn('mt-1.5 text-xs break-words', job.status === 'failed' ? 'text-danger' : 'text-muted')}>
         {job.status === 'failed' ? `失败原因：${job.error ?? job.message}（不会自动回退为原曲）` : job.message}
       </div>
@@ -147,8 +157,20 @@ function JobStatus({ job, title = '分离任务', progressLabel = '人声分离�
   );
 }
 
-function StemTile({ asset, outdated }: { asset: AudioAsset; outdated: boolean }) {
+function rangePresets(asset: AudioAsset): string[] {
+  const ranges = asset.source.config?.ranges;
+  if (!Array.isArray(ranges)) return [];
+  return [...new Set(ranges
+    .map((r) => (r && typeof r === 'object' ? (r as { preset?: unknown }).preset : null))
+    .filter((x): x is string => typeof x === 'string' && x.length > 0))];
+}
+
+function StemTile({ asset, outdated, presets }: {
+  asset: AudioAsset; outdated: boolean;
+  presets: { name: string; architecture: string }[];
+}) {
   const sync = asset.sync_report as Record<string, any> | null;
+  const localPresets = rangePresets(asset);
   const activate = () => run(async () => {
     await api.post(ppath(`/audio/${asset.id}/activate`));
     return refreshProject();
@@ -178,8 +200,18 @@ function StemTile({ asset, outdated }: { asset: AudioAsset; outdated: boolean })
       {outdated && <div className="mt-1 text-xs text-warn">来自更换前的原曲，需重新分离（点上方“开始分离”）；在此之前不会被使用。</div>}
       <div className="mt-1 text-xs text-muted">
         {fmtMs(asset.duration_ms)} · {asset.sample_rate} Hz · {asset.channels} 声道
-        {asset.source.model && <> · {asset.source.model}</>}
-        {typeof asset.source.config?.preset === 'string' && <> · 预设 {asset.source.config.preset}</>}
+        {localPresets.length > 0 ? (
+          <> · {asset.source.model || '局部二次分离'} · 预设{' '}
+            {localPresets.map((name) => {
+              const arch = presets.find((p) => p.name === name)?.architecture;
+              return arch ? `${name}（${arch}）` : name;
+            }).join(' / ')}</>
+        ) : (
+          <>
+            {asset.source.model && <> · {asset.source.model}</>}
+            {typeof asset.source.config?.preset === 'string' && <> · 预设 {asset.source.config.preset}</>}
+          </>
+        )}
       </div>
       {sync && (
         <div className="mt-1.5 text-xs text-subtle">

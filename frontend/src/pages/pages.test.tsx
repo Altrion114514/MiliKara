@@ -10,7 +10,7 @@ import { Sidebar } from '@/components/shell/Sidebar';
 import { currentResult, useApp, WAVE_HEIGHT } from '@/store/app';
 import { useSimple } from '@/store/simple';
 import { toKatakana } from '@/lib/format';
-import { fixturePV, mockApi, renderUI, seedStore } from '@/test/helpers';
+import { fixtureInfo, fixturePV, mockApi, renderUI, seedStore } from '@/test/helpers';
 import { builtinSaved, plainStyle } from '@/test/style';
 import { AlignPage } from './Align';
 import { CalibratePage } from './Calibrate';
@@ -358,6 +358,51 @@ describe('interactions', () => {
     expect(screen.getByRole('progressbar', { name: '对齐进度' })).toBeInTheDocument();
   });
 
+  it('review: the model selector warns before downloading and lists each model', async () => {
+    const info = fixtureInfo();
+    info.separation_presets = [
+      { name: 'karaoke-roformer', model_filename: 'k.ckpt', architecture: 'MelBand', notes: '默认模型说明', license_note: '', downloaded: true, download_mb: 871 },
+      { name: 'instvoc-duality-v2', model_filename: 'd.ckpt', architecture: 'MelBand', notes: '日系高音女声更稳', license_note: '', downloaded: false, download_mb: 1639 },
+    ];
+    seedStore('review');
+    useApp.setState({ info });
+    serverLike();
+    renderUI(<ReviewPage />);
+    await userEvent.click(await screen.findByRole('button', { name: '二次分离人声' }));
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: '分离模型' }), 'instvoc-duality-v2');
+    expect(screen.getByText('这个模型还没下载到本机')).toBeInTheDocument();
+    expect(screen.getAllByText(/HTTPS_PROXY/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/日系高音女声更稳/).length).toBeGreaterThan(0);
+    await userEvent.click(screen.getByText(/各模型特点/));
+    expect(screen.getAllByText(/默认模型说明/).length).toBeGreaterThan(0);
+  });
+
+  it('review: 二次分离 shows the model download percentage from the progress message', async () => {
+    seedStore('review');
+    serverLike();
+    const running = { id: 'jdl', kind: 'line-reseparate', project_id: 'proj', status: 'running', progress: 0.07,
+      message: '下载分离模型 42%（400 MB/1.72 GB）', error: null, created: '2026-01-01T00:00:00+00:00', finished: null, output: null };
+    useApp.setState((st) => ({ jobs: { ...st.jobs, jdl: running as any }, jobHistory: { ...st.jobHistory, jdl: running as any } }));
+    renderUI(<ReviewPage />);
+    await userEvent.click(await screen.findByRole('button', { name: '二次分离人声' }));
+    expect(screen.getByText(/下载分离模型 42%/)).toBeInTheDocument();
+    expect(screen.getByText('42%')).toBeInTheDocument();
+  });
+
+  it('review: a failed 二次分离 from before a reload is not shown', async () => {
+    seedStore('review');
+    serverLike();
+    const failed = { id: 'jold', kind: 'line-reseparate', project_id: 'proj', status: 'failed', progress: 0, message: '失败',
+      error: '人声分离失败（退出码 1）', created: '2026-01-01T00:00:00+00:00', finished: '2026-01-01T00:00:01+00:00', output: null };
+    useApp.setState((st) => ({ jobHistory: { ...st.jobHistory, jold: failed as any } }));
+    renderUI(<ReviewPage />);
+    await userEvent.click(await screen.findByRole('button', { name: '二次分离人声' }));
+    expect(screen.queryByText(/失败原因：人声分离失败/)).toBeNull();
+    // a failure in this session stays visible
+    act(() => useApp.setState((st) => ({ jobs: { ...st.jobs, jnow: { ...failed, id: 'jnow' } as any } })));
+    expect(screen.getByText(/失败原因：人声分离失败/)).toBeInTheDocument();
+  });
+
   it('review: 二次分离人声 runs on the selected line\'s own audio', async () => {    seedStore('review');
     const api = serverLike();
     renderUI(<ReviewPage />);
@@ -603,6 +648,40 @@ describe('interactions', () => {
     await userEvent.click(screen.getByRole('tab', { name: /读音与发音单元/ }));
     await userEvent.click(screen.getByRole('tab', { name: /AI 注音/ }));
     expect(screen.getByPlaceholderText(/网页聊天的回复/)).toHaveValue('draft');
+  });
+
+  it('enhance: local reseparation stems show which model preset produced them', async () => {
+    localStorage.setItem('kara.enhanceTab', 'separation');
+    const pv = fixturePV();
+    for (const s of pv.project.audio) {
+      if (s.role !== 'vocals' && s.role !== 'instrumental') continue;
+      s.source = {
+        ...s.source, kind: 'separation', model: '局部二次分离',
+        config: { method: 'range-reseparation', ranges: [{ start_ms: 0, end_ms: 1000, source: 'instrumental', preset: 'kim-vocal-2' }] },
+      };
+    }
+    seedStore('enhance', pv);
+    const info = fixtureInfo();
+    info.separation_presets = [
+      { name: 'kim-vocal-2', model_filename: 'Kim_Vocal_2.onnx', architecture: 'MDX-Net', notes: '', license_note: '', downloaded: true },
+    ];
+    useApp.setState({ info });
+    serverLike();
+    renderUI(<EnhancePage />);
+    const matches = await screen.findAllByText(/局部二次分离 · 预设 kim-vocal-2（MDX-Net）/);
+    expect(matches.length).toBeGreaterThan(0);
+  });
+
+  it('enhance: several stem sets show their count instead of repeating every stem', async () => {
+    const pv = fixturePV();
+    const stems = pv.project.audio.filter((a) => a.role === 'vocals' || a.role === 'instrumental');
+    for (const s of stems) s.active = false;
+    pv.project.audio.push(...stems.map((s) => ({ ...structuredClone(s), id: `${s.id}-2` })));
+    seedStore('enhance', pv);
+    serverLike();
+    renderUI(<EnhancePage />);
+    const sep = await screen.findByRole('tab', { name: /人声分离/ });
+    expect(sep).toHaveTextContent('已有 2 组人声 + 伴奏');
   });
 
   it('mode: switching sends PATCH', async () => {

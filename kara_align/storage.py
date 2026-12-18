@@ -15,6 +15,7 @@ again when needed.  Deleting a project also drops the cache files of its audio n
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -89,6 +90,71 @@ def unused_assets(h, now: Optional[float] = None) -> list[Path]:
     return [f for f in d.iterdir() if f"assets/{f.name}" not in refs and _old(f, now)]
 
 
+def _stem_signature(a) -> tuple:
+    src = a.source
+    try:
+        preset = str((src.config or {}).get("preset", ""))
+    except AttributeError:
+        preset = ""
+    return (src.kind, src.model, src.model_version, src.parent_sha256, preset)
+
+
+def stem_sets(h) -> list[dict]:
+    """The vocal / instrumental stem pairs kept for a project, newest / active first."""
+    p = h.project
+    stems = [a for a in p.audio if a.role in STEMS]
+    used: set[str] = set()
+    groups: list[tuple[int, list]] = []
+
+    def pair(a, b) -> None:
+        used.update({a.id, b.id})
+        groups.append((min(stems.index(a), stems.index(b)), [a, b]))
+
+    # a separation run appends its vocals and instrumental one after the other
+    for i, a in enumerate(stems[:-1]):
+        b = stems[i + 1]
+        if a.id in used or b.id in used:
+            continue
+        if {a.role, b.role} == {"vocals", "instrumental"} and _stem_signature(a) == _stem_signature(b):
+            pair(a, b)
+    # imported / reordered singles: pair remaining vocals with a matching instrumental
+    left_v = [a for a in stems if a.id not in used and a.role == "vocals"]
+    for v in left_v:
+        if v.id in used:
+            continue
+        match = next((a for a in stems if a.id not in used and a.role == "instrumental"
+                      and _stem_signature(a) == _stem_signature(v)), None)
+        if match is not None:
+            pair(v, match)
+    for a in stems:
+        if a.id not in used:
+            used.add(a.id)
+            groups.append((stems.index(a), [a]))
+
+    out = []
+    for order, assets in groups:
+        paths = [h.dir / a.path for a in assets if a.path]
+        unique = list(dict.fromkeys(paths))
+        src = assets[0].source
+        preset = next((str(a.source.config.get("preset")) for a in assets
+                       if isinstance(a.source.config, dict) and a.source.config.get("preset")), None)
+        out.append({
+            "id": "+".join(a.id for a in assets),
+            "asset_ids": [a.id for a in assets],
+            "roles": [a.role for a in assets],
+            "size": sum(size_of(path) for path in unique),
+            "active": any(a.active for a in assets),
+            "kind": src.kind,
+            "preset": preset,
+            "model": src.model,
+            "_order": order,
+        })
+    out.sort(key=lambda s: (not s["active"], -s["_order"]))
+    for s in out:
+        s.pop("_order", None)
+    return out
+
+
 def project_usage(h) -> dict:
     """The parts of one project's folder, in bytes."""
     p = h.project
@@ -117,17 +183,21 @@ def project_usage(h) -> dict:
     total = size_of(h.dir)
     part["other"] = max(0, total - sum(part.values()))
     exports.sort(key=lambda e: e["modified"], reverse=True)
+    sets = stem_sets(h)
     return {"size": total, "parts": part, "exports": exports,
-            "stems": any(a.role in STEMS for a in p.audio)}
+            "stems": bool(sets), "stem_sets": sets}
 
 
-def drop_stems(h) -> int:
-    """Remove the separated stems (made again by separating); the caller holds no lock."""
+def drop_stems(h, asset_ids: Optional[Iterable[str]] = None) -> int:
+    """Remove all separated stems, or only the given asset ids; the caller holds no lock."""
+    wanted = None if asset_ids is None else {str(x) for x in asset_ids}
     with h.lock:
-        gone = [a for a in h.project.audio if a.role in STEMS]
+        gone = [a for a in h.project.audio
+                if a.role in STEMS and (wanted is None or a.id in wanted)]
         if not gone:
             return 0
-        h.project.audio = [a for a in h.project.audio if a.role not in STEMS]
+        ids = {a.id for a in gone}
+        h.project.audio = [a for a in h.project.audio if a.id not in ids]
         h.save()
         keep = referenced(h.project)
     return sum(_remove(h.dir / a.path) for a in gone if a.path and a.path not in keep and (h.dir / a.path).exists())
@@ -232,12 +302,160 @@ def clean_leftovers(items: list[dict]) -> int:
 # --------------------------------------------------------------------------- summary
 
 
+_MODEL_CATEGORIES = {"separation": 0, "asr": 1, "alignment": 2, "other": 3}
+_SEPARATION_LABELS = {
+    "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt": "MelBand RoFormer（melband-roformer / melband-roformer-hi）",
+    "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt":
+        "卡拉OK RoFormer（karaoke-roformer / karaoke-roformer-hi / karaoke-roformer-keepchorus）",
+    "model_bs_roformer_ep_317_sdr_12.9755.ckpt": "BS-RoFormer（bs-roformer）",
+    "UVR-MDX-NET-Inst_HQ_3.onnx": "MDX-Net 快速模型（mdx-fast）",
+    "MDX23C-8KFFT-InstVoc_HQ.ckpt": "MDX23C（mdx23c-instvoc / 高音二次清理）",
+    "Kim_Vocal_2.onnx": "Kim Vocal 2（kim-vocal-2）",
+    "melband_roformer_instvox_duality_v2.ckpt": "InstVoc Duality V2（instvoc-duality-v2）",
+}
+_SEPARATION_COMPANIONS = {
+    "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt": ["model_mel_band_roformer_ep_3005_sdr_11.4360.yaml"],
+    "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt":
+        ["mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml"],
+    "model_bs_roformer_ep_317_sdr_12.9755.ckpt": ["model_bs_roformer_ep_317_sdr_12.9755.yaml"],
+    "melband_roformer_instvox_duality_v2.ckpt": ["config_melbandroformer_instvoc_duality.yaml"],
+}
+_ALIGNMENT_LABELS = {
+    "models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn":
+        "默认对齐模型（mms-ja，也用于听音注音的词典声学打分）",
+}
+
+
+def _model_entry(entry_id: str, category: str, label: str, paths: list[Path], *, deletable: bool = True) -> dict:
+    existing = [p for p in paths if p.exists() or p.is_symlink()]
+    return {"id": entry_id, "category": category, "label": label,
+            "path": str(existing[0]) if existing else str(paths[0]), "paths": existing,
+            "size": sum(size_of(p) for p in existing), "deletable": deletable}
+
+
+def _separation_model_entries(sep_dir: Path) -> list[dict]:
+    out: list[dict] = []
+    claimed: set[str] = set()
+
+    def add(entry_id: str, label: str, names: Iterable[str]) -> None:
+        paths: list[Path] = []
+        for name in names:
+            for candidate in (sep_dir / name, sep_dir / (name + ".size")):
+                if candidate.exists():
+                    paths.append(candidate)
+                    claimed.add(candidate.name)
+        if paths:
+            out.append(_model_entry(entry_id, "separation", label, paths))
+
+    for name, label in _SEPARATION_LABELS.items():
+        if (sep_dir / name).exists():
+            add(f"separation/{name}", label, [name, *_SEPARATION_COMPANIONS.get(name, [])])
+
+    demucs_yaml = sep_dir / "htdemucs_ft.yaml"
+    if demucs_yaml.exists():
+        names = ["htdemucs_ft.yaml"]
+        try:
+            ids = re.findall(r"[0-9a-f]{8}", demucs_yaml.read_text(encoding="utf-8"))
+            names += [p.name for p in sep_dir.glob("*.th") if any(p.name.startswith(i) for i in ids)]
+        except OSError:
+            pass
+        add("separation/demucs-htdemucs", "Demucs v4（demucs-htdemucs）", names)
+
+    partials = sorted({p.name[:-5] if p.name.endswith(".part") else p.name[:-10]
+                       for p in sep_dir.iterdir()
+                       if p.is_file() and (p.name.endswith(".part") or p.name.endswith(".part.json"))})
+    for base in partials:
+        names = [n for n in (base + ".part", base + ".part.json") if (sep_dir / n).exists()]
+        add(f"separation/partial/{base}", f"{base}（未完成的下载，断点续传用）", names)
+
+    rest = [p for p in sep_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.name not in claimed]
+    if rest:
+        rest.sort(key=lambda p: p.name)
+        out.append(_model_entry("separation/index", "separation",
+                                "分离模型索引与配置文件（可删，会自动重新下载）", rest))
+    return out
+
+
+def _asr_model_entries(asr_dir: Path) -> list[dict]:
+    labels: dict[str, str] = {}
+    try:
+        from .reading import asr
+        for p in asr.ASR_PRESETS:
+            if not p.requires_download:
+                continue
+            model_id = p.model_id
+            if "/" in model_id and not Path(model_id).is_absolute():
+                labels["models--" + model_id.replace("/", "--")] = f"{p.label}（{p.name}）"
+            labels[p.name] = f"{p.label}（{p.name}）"
+    except Exception:
+        pass
+    out = []
+    if asr_dir.is_dir():
+        for d in sorted(asr_dir.iterdir(), key=lambda p: p.name):
+            if d.name.startswith(".") or not d.is_dir():
+                continue
+            out.append(_model_entry(f"asr/{d.name}", "asr", labels.get(d.name, d.name), [d]))
+    return out
+
+
+def _alignment_model_entries(align_dir: Path) -> list[dict]:
+    out = []
+    if align_dir.is_dir():
+        for d in sorted(align_dir.iterdir(), key=lambda p: p.name):
+            if d.name.startswith(".") or not d.is_dir():
+                continue
+            out.append(_model_entry(f"alignment/{d.name}", "alignment",
+                                    _ALIGNMENT_LABELS.get(d.name, d.name), [d]))
+    return out
+
+
+def model_entries() -> list[dict]:
+    root = store.models_dir()
+    entries: list[dict] = []
+    for sub in ("separation", "asr", "alignment"):
+        d = root / sub
+        if not d.is_dir():
+            continue
+        if sub == "separation":
+            entries += _separation_model_entries(d)
+        elif sub == "asr":
+            entries += _asr_model_entries(d)
+        else:
+            entries += _alignment_model_entries(d)
+    known = {"separation", "asr", "alignment"}
+    for p in sorted(root.iterdir(), key=lambda x: x.name):
+        if p.name in known or p.name.startswith("."):
+            continue
+        entries.append(_model_entry(f"other/{p.name}", "other", p.name, [p]))
+    entries.sort(key=lambda e: (_MODEL_CATEGORIES.get(e["category"], 9), -e["size"], e["label"]))
+    return entries
+
+
+def delete_models(ids: Iterable[str]) -> int:
+    wanted = set(ids)
+    if not wanted:
+        return 0
+    root = store.models_dir()
+    freed = 0
+    for entry in model_entries():
+        if entry["id"] not in wanted or not entry["deletable"]:
+            continue
+        for path in entry["paths"]:
+            if not store.inside(root, path):
+                continue
+            freed += _remove(path)
+    return freed
+
+
 def models_usage() -> dict:
     try:
-        d = store.models_dir()
+        root = store.models_dir()
     except OSError:
-        return {"size": 0, "path": None}
-    return {"size": size_of(d), "path": str(d)}
+        return {"size": 0, "path": None, "items": []}
+    entries = model_entries()
+    items = [{k: e[k] for k in ("id", "category", "label", "path", "size", "deletable")} for e in entries]
+    return {"size": size_of(root), "path": str(root), "items": items}
 
 
 def disk() -> dict:

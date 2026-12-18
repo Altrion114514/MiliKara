@@ -5,9 +5,9 @@ import { useState } from 'react';
 import { player } from '@/audio/player';
 import { revealOnWaveform } from '@/audio/waveformRef';
 import { api } from '@/lib/api';
-import { fmtMs } from '@/lib/format';
+import { cn, fmtBytes, fmtMs, progressFromMessage } from '@/lib/format';
 import type { Job } from '@/lib/types';
-import { isOpenProject, ppath, refreshProject, run, trackJob, useApp, useJob, useView } from '@/store/app';
+import { isOpenProject, ppath, refreshProject, run, trackJob, useApp, useSessionJob, useView } from '@/store/app';
 import { Badge, Button, Callout, Progress, Select } from '@/components/ui';
 import { HelpButton } from '@/components/guide/Help';
 import type { LineStats } from './helpers';
@@ -23,12 +23,14 @@ const SOURCE_LABEL: Record<Source, string> = {
 export function LineReseparate({ stat, targets }: { stat: LineStats; targets: LineStats[] }) {
   const info = useApp((s) => s.info);
   const view = useView()!;
-  const job = useJob('line-reseparate');
+  const job = useSessionJob('line-reseparate');
   const busy = !!job && (job.status === 'queued' || job.status === 'running');
+  const shownProgress = progressFromMessage(job?.message) ?? job?.progress ?? 0;
   const presets = info?.separation_presets ?? [];
   const [source, setSource] = useState<Source>('instrumental');
   const [preset, setPreset] = useState(
     presets.find((p) => p.name === 'karaoke-roformer')?.name ?? presets[0]?.name ?? 'karaoke-roformer');
+  const selectedPreset = presets.find((p) => p.name === preset);
   const available = info?.separation_available ?? false;
   const stems = !!view.audio.vocals?.available && !!view.audio.instrumental?.available;
   const selected = targets.length ? targets : [stat];
@@ -128,6 +130,39 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
         </label>
       </div>
 
+      {selectedPreset && (
+        <p className="text-[11.5px] leading-5 text-subtle">
+          <b className="font-medium text-muted">{selectedPreset.architecture}</b>
+          {selectedPreset.downloaded === false
+            ? ` · 首次使用需下载${selectedPreset.download_mb ? `约 ${fmtBytes(selectedPreset.download_mb * 1024 * 1024)}` : ''}`
+            : selectedPreset.downloaded ? ' · 已下载' : ''}
+          ：{selectedPreset.notes}
+        </p>
+      )}
+      {selectedPreset?.downloaded === false && (
+        <Callout tone="warn" title="这个模型还没下载到本机">
+          「{selectedPreset.name}」首次使用需要从 GitHub 下载{selectedPreset.download_mb ? `（约 ${fmtBytes(selectedPreset.download_mb * 1024 * 1024)}）` : ''}，耗时可能较长。
+          下载慢或失败时，请先开启系统代理（或设置环境变量 <code>HTTPS_PROXY</code>）后重试；下载完成后会保存在本机，以后不用再下。
+        </Callout>
+      )}
+      {presets.length > 0 && (
+        <details className="rounded-xl border border-line bg-surface-2/40 px-3.5 py-2.5 text-[12px]">
+          <summary className="cursor-pointer font-medium text-muted">各模型特点（点开对比，方便选择）</summary>
+          <ul className="mt-2 space-y-1.5 text-muted">
+            {presets.map((p) => (
+              <li key={p.name} className={cn('leading-5', p.name === preset && 'text-fg')}>
+                <span className="font-medium">{p.name}</span>
+                <span className="text-subtle">
+                  {' '}· {p.architecture}
+                  {p.downloaded === false ? ` · 需下载${p.download_mb ? `约 ${fmtBytes(p.download_mb * 1024 * 1024)}` : ''}` : p.downloaded ? ' · 已下载' : ''}：
+                </span>
+                {p.notes}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" size="sm" icon={<Scissors className="size-3.5" />}
           loading={busy} disabled={!available || !stems || !runnable.length || busy} onClick={start}
@@ -149,9 +184,9 @@ export function LineReseparate({ stat, targets }: { stat: LineStats; targets: Li
             <Badge tone={{ queued: 'neutral', running: 'accent', succeeded: 'ok', failed: 'danger', cancelled: 'neutral' }[job.status] as any}>
               {{ queued: '排队中', running: '运行中', succeeded: '完成', failed: '失败', cancelled: '已取消' }[job.status]}
             </Badge>
-            {busy && <span className="tabular text-xs text-muted">{Math.round(job.progress * 100)}%</span>}
+            {busy && <span className="tabular text-xs text-muted">{Math.round(shownProgress * 100)}%</span>}
           </div>
-          {busy && <Progress value={job.progress} className="mt-2" label="二次分离进度" />}
+          {busy && <Progress value={shownProgress} className="mt-2" label="二次分离进度" />}
           <div className={job.status === 'failed' ? 'mt-1.5 text-xs text-danger' : 'mt-1.5 text-xs text-muted'}>
             {job.status === 'failed' ? `失败原因：${job.error ?? job.message}` : job.message}
           </div>
