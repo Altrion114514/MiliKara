@@ -8,7 +8,7 @@ import { cn } from '@/lib/format';
 import { isEnter, isEscape } from '@/lib/keys';
 import type { Mode, ProjectView } from '@/lib/types';
 import { loadProjects, ppath, run, setPV, setStep, toast, useProject, useView } from '@/store/app';
-import { saveSettings, setUi } from '@/store/simple';
+import { saveSettings, setSimplePage } from '@/store/simple';
 import { arrowNav, Button, Callout, Card, CardBody, CardHeader, Input, PageHeader } from '@/components/ui';
 import { INTRO } from '@/lib/guide';
 import { HelpButton } from '@/components/guide/Help';
@@ -82,7 +82,7 @@ export function ModePage() {
       // 只分离人声不是项目模式（没有歌词和对齐）：转到极简模式的同名单步流程
       void run(async () => {
         await saveSettings({ simple: { default_mode: 'separate' } });
-        setUi('simple');
+        setSimplePage('home');
         toast('ok', '已切换到极简模式的“只分离人声”', '放入视频即可开始；也可以随时切回详细模式');
       }, '切换失败');
       return;

@@ -8,6 +8,7 @@ import { player } from '@/audio/player';
 import { StudioDock } from '@/components/shell/StudioDock';
 import { Sidebar } from '@/components/shell/Sidebar';
 import { currentResult, useApp, WAVE_HEIGHT } from '@/store/app';
+import { useSimple } from '@/store/simple';
 import { toKatakana } from '@/lib/format';
 import { fixturePV, mockApi, renderUI, seedStore } from '@/test/helpers';
 import { builtinSaved, plainStyle } from '@/test/style';
@@ -610,6 +611,25 @@ describe('interactions', () => {
     renderUI(<ModePage />);
     await userEvent.click(screen.getByRole('radio', { name: /普通模式/ }));
     await waitFor(() => expect(api.find('PATCH', `/projects/${PID}`)[0].body).toEqual({ mode: 'plain' }));
+  });
+
+  it('mode: choosing 只分离人声 opens simple mode on the 制作 page', async () => {
+    seedStore('mode');
+    mockApi({ 'PUT /api/settings': () => ({}) });
+    useSimple.setState({ ui: 'pro', page: 'settings' });
+    renderUI(<ModePage />);
+    await userEvent.click(screen.getByRole('radio', { name: /只分离人声/ }));
+    await waitFor(() => expect(useSimple.getState()).toMatchObject({ ui: 'simple', page: 'home' }));
+  });
+
+  it('home: creating with 只分离人声 opens simple mode on the 制作 page', async () => {
+    useApp.setState({ pid: null, pv: null, projects: [] });
+    mockApi({ 'PUT /api/settings': () => ({}), 'GET /api/projects': () => [] });
+    useSimple.setState({ ui: 'pro', page: 'tools' });
+    renderUI(<HomePage />);
+    await userEvent.click(screen.getByRole('radio', { name: /只分离人声/ }));
+    await userEvent.click(screen.getByRole('button', { name: /创建并开始/ }));
+    await waitFor(() => expect(useSimple.getState()).toMatchObject({ ui: 'simple', page: 'home' }));
   });
 
   it('sidebar navigates between steps', async () => {
