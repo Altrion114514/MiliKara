@@ -376,3 +376,22 @@ def test_truncated_zip_is_resumed_even_without_remote_size(tmp_path, monkeypatch
     monkeypatch.setattr(md, "_open_stream", stream)
     assert md.download_file_resumable("https://example.test/model.ckpt", out) == out
     assert out.read_bytes() == head + rest
+
+
+def test_write_size_sidecars_marks_fetched_models_complete(tmp_path, monkeypatch):
+    names = ("model.ckpt", "model.yaml", "download_checks.json")
+    for name in names:
+        (tmp_path / name).write_text(f"content:{name}", encoding="utf-8")
+    md.write_size_sidecars(tmp_path)
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    before = snapshot()
+    assert {n for n in before if n.endswith(".size")} == {f"{n}.size" for n in names}
+    monkeypatch.setattr(md, "_remote_size", lambda *a: (_ for _ in ()).throw(AssertionError("no HEAD")))
+    monkeypatch.setattr(md, "_open_stream", lambda *a: (_ for _ in ()).throw(AssertionError("no GET")))
+    for name in names:
+        p = tmp_path / name
+        assert md.download_file_resumable(f"https://example.test/{name}", p) == p
+    assert snapshot() == before

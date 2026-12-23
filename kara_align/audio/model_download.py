@@ -140,6 +140,18 @@ def _store_size(sidecar: Path, size: int) -> None:
         pass
 
 
+def write_size_sidecars(directory: Path) -> None:
+    # Mark fetched models complete so downloads skip them.
+    for p in directory.iterdir():
+        if p.is_symlink() or not p.is_file():
+            continue
+        if p.name.startswith(".") or p.name.endswith(".part.json"):
+            continue
+        if p.suffix not in (".ckpt", ".yaml", ".json"):
+            continue
+        p.with_name(p.name + ".size").write_text(str(p.stat().st_size), encoding="ascii")
+
+
 def _fmt(n: int) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.0f} KB"

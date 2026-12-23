@@ -376,14 +376,15 @@ def _separation_model_entries(sep_dir: Path, *, deletable: bool = True,
             if p.is_file() and not p.name.startswith(".") and p.name not in claimed]
     if rest:
         rest.sort(key=lambda p: p.name)
-        index = [p for p in rest if p.name in _SEPARATION_INDEX_FILES]
+        index_names = _SEPARATION_INDEX_FILES | {name + ".size" for name in _SEPARATION_INDEX_FILES}
+        index = [p for p in rest if p.name in index_names]
         if index:
             idx_label = ("分离模型索引与配置文件（可删，会自动重新下载）"
                          if deletable else f"分离模型索引与配置文件{label_suffix}")
             out.append(_model_entry(f"{id_prefix}separation/index", "separation",
                                     idx_label, index, deletable=deletable))
         for p in rest:
-            if p.name in _SEPARATION_INDEX_FILES:
+            if p.name in index_names:
                 continue
             label = (f"{p.name}（不在内置预设中，删除后不会自动重新下载）"
                      if p.name.lower().endswith(_MODEL_WEIGHT_SUFFIXES)

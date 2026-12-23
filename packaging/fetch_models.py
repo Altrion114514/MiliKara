@@ -56,6 +56,9 @@ def main() -> None:
     sep_dir = models_dir()
     Separator(model_file_dir=str(sep_dir), output_dir=str(sep_dir)).load_model(model_filename=preset.model_filename)
     assert (sep_dir / preset.model_filename).stat().st_size > 100_000_000, "separation weights missing"
+    from kara_align.audio.model_download import write_size_sidecars
+
+    write_size_sidecars(sep_dir)
 
     if args.with_asr:
         from kara_align.reading.asr import get_preset

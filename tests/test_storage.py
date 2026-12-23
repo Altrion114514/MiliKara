@@ -203,6 +203,23 @@ def test_unrecognized_separation_weights_are_not_grouped_with_index(tmp_path, mo
     assert "custom-voice.ckpt" not in entries["separation/index"]["path"]
 
 
+def test_index_size_sidecars_belong_to_the_index_model_entry(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    sep = root / "separation"
+    sep.mkdir(parents=True)
+    (sep / "download_checks.json").write_bytes(b"{}")
+    (sep / "download_checks.json.size").write_text("2", encoding="utf-8")
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(root))
+    entries = {e["id"]: e for e in storage.model_entries()}
+    index = entries["separation/index"]
+    assert index["size"] == 3
+    assert sorted(p.name for p in index["paths"]) == ["download_checks.json", "download_checks.json.size"]
+    assert "separation/custom/download_checks.json.size" not in entries
+    assert storage.delete_models(["separation/index"]) == 3
+    assert not (sep / "download_checks.json").exists()
+    assert not (sep / "download_checks.json.size").exists()
+
+
 def test_deleting_models_is_refused_while_busy(tmp_path, monkeypatch):
     c, ws, h = _setup(tmp_path, monkeypatch)
     root = tmp_path / "models"
