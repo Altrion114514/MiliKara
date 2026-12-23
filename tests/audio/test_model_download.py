@@ -72,6 +72,30 @@ def test_truncated_file_left_by_the_separator_is_resumed(tmp_path, monkeypatch):
     assert out.read_bytes() == data
 
 
+def test_older_index_file_is_replaced_not_resumed(tmp_path, monkeypatch):
+    old = b'{"models": ["a"]}'
+    data = b'{"models": ["a", "b", "c"]}'
+    out = tmp_path / "download_checks.json"
+    out.write_bytes(old)
+    monkeypatch.setattr(md, "_remote_size", lambda url: len(data))
+    seen = []
+
+    def stream(url, headers, timeout):
+        seen.append(headers.get("Range"))
+        rng = headers.get("Range")
+        if rng:
+            start = int(rng[6:].split("-")[0])
+            return FakeResponse(206, {"content-range": f"bytes {start}-{len(data) - 1}/{len(data)}"},
+                                [data[start:]])
+        return FakeResponse(200, {"content-length": str(len(data))}, [data])
+
+    monkeypatch.setattr(md, "_open_stream", stream)
+    assert md.download_file_resumable("https://example.test/download_checks.json", out) == out
+    assert out.read_bytes() == data
+    assert seen == [None]
+    assert (tmp_path / "download_checks.json.size").read_text() == str(len(data))
+
+
 def test_complete_file_skips_network_when_size_is_known(tmp_path, monkeypatch):
     data = b"complete"
     out = tmp_path / "model.ckpt"

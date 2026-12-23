@@ -123,6 +123,22 @@ describe('player decoding and project switches (F-M7 / F-M10)', () => {
     expect(player.loop).toEqual({ on: false, start: null, end: null });
   });
 
+  it('stems becoming available while playing the original keep playback', async () => {
+    const pv = fixturePV();
+    const withoutStems = structuredClone(pv);
+    withoutStems.view.audio.vocals = { ...withoutStems.view.audio.vocals!, available: false };
+    withoutStems.view.audio.instrumental = { ...withoutStems.view.audio.instrumental!, available: false };
+    await loadPlayer(withoutStems);
+    player.setLoop(1000, 2000);
+    player.play(1500);
+    expect(player.playing).toBe(true);
+    await act(async () => { await player.syncAssets(pv.project.id, pv); });
+    expect(player.source).toBe('original');
+    expect(player.playing).toBe(true);
+    expect(player.offsetMs).toBe(1500);
+    expect(player.loop).toEqual({ on: true, start: 1000, end: 2000 });
+  });
+
   it('choosing another stem switches the buffer to it and clears the playhead', async () => {
     const pv = fixturePV();
     const api = await loadPlayer(pv);

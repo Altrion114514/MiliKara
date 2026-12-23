@@ -401,7 +401,12 @@ export function SliderField({
             'cursor-text transition hover:border-line-strong focus:border-accent',
           )}
           value={shown}
-          onFocus={(e) => { setDraft(value.toFixed(decimals)); requestAnimationFrame(() => e.target.select()); }}
+          onFocus={(e) => {
+            const el = e.currentTarget;
+            const initial = value.toFixed(decimals);
+            setDraft(initial);
+            requestAnimationFrame(() => { if (document.activeElement === el && el.value === initial) el.select(); });
+          }}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={(e) => commitDraft(e.currentTarget.value)}
           onKeyDown={(e) => {

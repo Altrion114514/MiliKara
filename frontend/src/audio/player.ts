@@ -108,12 +108,14 @@ class Player {
         if (v.keep_vocal_hash) versions[role] = v.keep_vocal_hash;
       }
     }
-    const changed = ROLES.some((role) => wanted[role] !== this.assets[role]);
+    const changedRoles = ROLES.filter((role) => wanted[role] !== this.assets[role]);
+    const sourceChanged = changedRoles.some((role) => this.rolesFor(this.source).includes(role));
+    const originalChanged = this.assets.original !== undefined && wanted.original !== this.assets.original;
     if (pid !== this.pid) {
       this.reset();
       this.pid = pid;
-    } else if (changed) {
-      // the original or one of the active stems was replaced / switched: start from the beginning
+    } else if (sourceChanged || originalChanged) {
+      // the original or a stem used by the current source was replaced / switched: start from the beginning
       this.stopNodes();
       this.playing = false;
       this.pendingPlay = null;

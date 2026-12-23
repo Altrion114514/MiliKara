@@ -415,11 +415,16 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
             _store_size(sidecar, remote)
             return out
         elif local < remote:
-            # truncated file left by an earlier download: keep its bytes and resume from there
-            if not part.exists() or part.stat().st_size < local:
-                manifest.unlink(missing_ok=True)
-                os.replace(out, part)
+            if _is_weight_name(out.name):
+                # truncated weight file left by an earlier download: keep its bytes and resume from there
+                if not part.exists() or part.stat().st_size < local:
+                    manifest.unlink(missing_ok=True)
+                    os.replace(out, part)
+                else:
+                    out.unlink()
             else:
+                # a config / index file without a .size record is an older version, not a
+                # truncated download: appending the new remote tail would corrupt it
                 out.unlink()
         else:
             out.unlink()
