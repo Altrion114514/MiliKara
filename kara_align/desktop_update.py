@@ -256,7 +256,14 @@ def _download_verified(
 
 
 def _verify_overlay_imports(site_dir: Path, expected_version: str) -> None:
-    code = "import kara_align, kara_align.cli, kara_align.web.server; print(kara_align.__version__)"
+    # Run from a neutral temp cwd (outside any source repo) and drop editable sys.meta_path finders
+    # so sys.path[0] ('') cannot shadow the newly extracted overlay package in `site_dir`.
+    code = (
+        "import sys; "
+        "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in type(f).__module__.lower() and 'editable' not in type(f).__name__.lower()]; "
+        "import kara_align, kara_align.cli, kara_align.web.server; "
+        "print(kara_align.__version__)"
+    )
     existing_pp = os.environ.get("PYTHONPATH", "").strip()
     pp = f"{site_dir}{os.pathsep}{existing_pp}" if existing_pp else str(site_dir)
     env = {
@@ -271,6 +278,7 @@ def _verify_overlay_imports(site_dir: Path, expected_version: str) -> None:
     try:
         r = subprocess.run(
             [sys.executable, "-c", code],
+            cwd=str(site_dir.parent),
             env=env,
             capture_output=True,
             text=True,

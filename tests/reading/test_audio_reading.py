@@ -283,6 +283,7 @@ def test_download_failure_message_explains_unreachable_hub():
 
 
 def test_asr_download_checks_symlink_support_before_parallel_snapshot(tmp_path, monkeypatch):
+    pytest.importorskip("huggingface_hub")
     from huggingface_hub import file_download
     from kara_align.reading import asr_download
 
@@ -479,6 +480,11 @@ def test_asr_loads_from_validated_snapshot_directly(tmp_path, monkeypatch):
         ("Qwen/Qwen2.5-Omni-3B", asr.load_qwen2_5_omni),
         ("Qwen/Qwen3-ASR-1.7B", asr.load_qwen3_asr),
     ]):
+        if preset_id == "Qwen/Qwen3-ASR-1.7B":
+            import importlib.util
+
+            if importlib.util.find_spec("transformers") is None:
+                continue
         snap_dir = tmp_path / f"direct_{idx}"
         snap_dir.mkdir()
         (snap_dir / "config.json").write_text("{}")
@@ -494,7 +500,8 @@ def test_asr_loads_from_validated_snapshot_directly(tmp_path, monkeypatch):
 
 
 def test_asr_stopping_criteria_follows_cancel_token(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
 
     class _Base:
         pass
@@ -536,7 +543,8 @@ def test_asr_stopping_criteria_follows_cancel_token(monkeypatch):
 
 
 def test_whisper_beam_search_stops_early_on_cancel(tmp_path, monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     from transformers import WhisperConfig, WhisperFeatureExtractor, WhisperForConditionalGeneration, WhisperTokenizer
 
     cfg = WhisperConfig(
@@ -729,6 +737,8 @@ def test_server_asr_routes_and_task_reexport(tmp_path, monkeypatch):
 
 def test_whisper_warning_filter_and_attention_mask(caplog):
     import logging
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     from transformers import WhisperConfig, WhisperFeatureExtractor, WhisperForConditionalGeneration
 
     flt = asr._WhisperGenWarningFilter()
@@ -796,7 +806,8 @@ def test_whisper_warning_filter_and_attention_mask(caplog):
 
 
 def test_qwen_backends_offline_smoke():
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     from transformers import Qwen2_5OmniThinkerConfig, Qwen2_5OmniThinkerForConditionalGeneration, WhisperFeatureExtractor
     from kara_align.reading import qwen3_asr_backend
 
@@ -931,6 +942,7 @@ def test_hf_sources_concurrent_race_and_error_formatting():
 
 
 def test_asr_download_source_fallback_mid_download(tmp_path, monkeypatch):
+    pytest.importorskip("huggingface_hub")
     from huggingface_hub import file_download
     from kara_align.reading import asr_download
 
@@ -1164,6 +1176,7 @@ def test_opus_review_hf_sources_and_download_security(tmp_path, monkeypatch):
     import errno
     import sys
     import time
+    pytest.importorskip("huggingface_hub")
     from huggingface_hub import constants as hf_constants
     from huggingface_hub import file_download
     from kara_align.reading import asr_download, hf_sources

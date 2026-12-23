@@ -35,10 +35,10 @@ def _make_video(tmp_path):
     wav = tmp_path / "a.wav"
     sf.write(wav, _click_track(), SR)
     out = tmp_path / "clip.mp4"
-    cmd = [ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=6.5",
+    cmd = [ffmpeg_path(), "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=6.5",
            "-itsoffset", str(AUDIO_OFFSET), "-i", str(wav), "-map", "0:v", "-map", "1:a",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out)]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=120, check=True)
     return out
 
 
@@ -97,8 +97,8 @@ def test_audio_upload_clears_video_and_export_requires_video(tmp_path):
 
 def test_video_without_audio_is_rejected(tmp_path):
     out = tmp_path / "silent.mp4"
-    subprocess.run([ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
+    subprocess.run([ffmpeg_path(), "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], stdin=subprocess.DEVNULL, timeout=120, check=True)
     h = S.create_dir(tmp_path / "proj", "v", "plain")
     with pytest.raises(Exception, match="没有音轨"):
         S.add_media(h, out, "original")

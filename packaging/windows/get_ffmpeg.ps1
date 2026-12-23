@@ -5,8 +5,13 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 
 $names = gh api repos/BtbN/FFmpeg-Builds/releases/tags/latest --jq '.assets[].name'
-$name = $names | Where-Object { $_ -match '^ffmpeg-n(\d+\.\d+)-latest-win64-gpl-\d+\.\d+\.zip$' } |
+# Prefer FFmpeg 8.x/7.x stable release branch before 9.x if available, as 9.x has shown intermittent mux hangs on Windows Server 2025
+$stable = $names | Where-Object { $_ -match '^ffmpeg-n([78]\.\d+)-latest-win64-gpl-\d+\.\d+\.zip$' } |
   Sort-Object { [version]($_ -replace '^ffmpeg-n(\d+\.\d+).*$', '$1') } | Select-Object -Last 1
+$name = if ($stable) { $stable } else {
+  $names | Where-Object { $_ -match '^ffmpeg-n(\d+\.\d+)-latest-win64-gpl-\d+\.\d+\.zip$' } |
+    Sort-Object { [version]($_ -replace '^ffmpeg-n(\d+\.\d+).*$', '$1') } | Select-Object -Last 1
+}
 if (-not $name) { throw "no win64-gpl release build in BtbN/FFmpeg-Builds" }
 Write-Host "ffmpeg: $name"
 

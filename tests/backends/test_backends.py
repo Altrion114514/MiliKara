@@ -2,6 +2,7 @@ import builtins
 import json
 import logging
 import os
+import sys
 import types
 
 import numpy as np
@@ -501,7 +502,9 @@ def test_wav2vec2_fast_path_respects_hf_endpoint_offline_and_shard_safety(tmp_pa
         return str(s)
 
     monkeypatch.setattr(hf_sources, "resolve_endpoints", fake_resolve)
-    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snap)
+    fake_hf_hub = types.ModuleType("huggingface_hub")
+    fake_hf_hub.snapshot_download = fake_snap  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_hub)
 
     out_snap = W._download_hub_snapshot("org/fast", "rev1", str(tmp_path / "dl_cache"))
     assert out_snap is not None
