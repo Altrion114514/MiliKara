@@ -452,6 +452,7 @@ def cmd_cache(a) -> None:
 
 def cmd_serve(a) -> None:
     import asyncio
+    import os
 
     import uvicorn
 
@@ -460,24 +461,85 @@ def cmd_serve(a) -> None:
 
     install_console_capture()  # the WebUI's “Log → 终端日志” shows the same text as this terminal
 
+    desktop = bool(getattr(a, "desktop", False)) or os.environ.get("MILIKARA_DESKTOP") == "1"
     extra = set(a.allow_host or [])
     if a.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
         extra.add(a.host)  # listening on a named address: requests to it are accepted
-    app = create_app(Path(a.root) if a.root else None, allowed_hosts=extra)
+    app = create_app(Path(a.root) if a.root else None, allowed_hosts=extra, desktop=desktop)
     port = free_port(a.host) if a.port == "auto" else int(a.port)
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "::") else a.host
     url = f"http://{'[' + shown + ']' if ':' in shown else shown}:{port}"
-    print(f"MiliKara WebUI: {url}", file=sys.stderr)
-    if a.open:
+    print(f"MiliKara WebUI: {url}", file=sys.stderr, flush=True)
+    if a.open and not desktop:
         _open_when_ready(url)
     setup_logging()  # failures and server errors also go to <home>/logs/milikara.log
     server = uvicorn.Server(uvicorn.Config(app, host=a.host, port=port, log_level="warning"))
+    exit_state = {"code": 0}
+
+    def request_exit(code: int = 0) -> None:
+        exit_state["code"] = code
+        server.should_exit = True
+
+    app.state.request_exit = request_exit
+    if getattr(a, "parent_pid", None):
+        _start_parent_watchdog(int(a.parent_pid), request_exit)
 
     async def serve() -> None:
         asyncio.get_running_loop().set_exception_handler(quiet_connection_resets)
         await server.serve()
 
     asyncio.run(serve())
+    if exit_state["code"]:
+        raise SystemExit(exit_state["code"])
+
+
+def _pid_alive(pid: int) -> bool:
+    import os
+
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return False
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        if os.getppid() == 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _start_parent_watchdog(parent_pid: int, request_exit) -> None:
+    """Stop the backend automatically if the native desktop window process crashes or is killed."""
+    import os
+    import threading
+    import time
+
+    def watch() -> None:
+        while True:
+            time.sleep(2.0)
+            if not _pid_alive(parent_pid):
+                request_exit(0)
+                time.sleep(8.0)
+                os._exit(0)
+
+    threading.Thread(target=watch, name="milikara-parent-watchdog", daemon=True).start()
 
 
 def quiet_connection_resets(loop, context: dict) -> None:
@@ -726,6 +788,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=_port, default=8765, help="端口（auto：从 8765 起第一个空闲端口）")
     p.add_argument("--open", action="store_true", help="启动后在浏览器中打开")
+    p.add_argument("--desktop", action="store_true", help="桌面窗口宿主模式")
+    p.add_argument("--parent-pid", type=int, default=None, help="桌面宿主 PID（宿主意外退出时自动回收后台服务）")
     p.add_argument("--root", help="项目根目录（默认 ~/.kara_align/projects）")
     p.add_argument("--allow-host", action="append", default=[],
                    help="除 127.0.0.1 / localhost 外还接受的主机名（例如在局域网中访问时本机的地址）")

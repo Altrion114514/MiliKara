@@ -3,7 +3,7 @@
 
 import { useMemo } from 'react';
 import { create } from 'zustand';
-import { api, ApiError, readableError } from '@/lib/api';
+import { api, ApiError, readableError, setDesktopMode } from '@/lib/api';
 import { errorHint } from '@/lib/errorHints';
 import type { AlignmentResult, Info, Job, ManualEdit, ProjectListItem, ProjectView } from '@/lib/types';
 import type { LineSingers } from '@/lib/singers';
@@ -221,7 +221,9 @@ export async function run<T>(fn: () => Promise<T>, errTitle = '操作失败'): P
 // ------------------------------------------------------------------ actions
 
 export async function loadInfo() {
-  set({ info: await api.get<Info>('/api/info') });
+  const info = await api.get<Info>('/api/info');
+  setDesktopMode(Boolean(info.desktop));
+  set({ info });
 }
 
 export async function loadProjects() {

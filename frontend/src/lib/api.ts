@@ -207,13 +207,99 @@ export async function downloadVideo(url: string, kind: 'video' | 'audio', dir?: 
   return api.post('/api/video/download', { url, kind, dir: (dir ?? '').trim() || null });
 }
 
+let _desktopMode = false;
+export function setDesktopMode(desktop: boolean) { _desktopMode = desktop; }
+export function isDesktopMode(): boolean { return _desktopMode; }
+
+async function desktopPost<T>(url: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'X-MiliKara-Desktop': '1',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    markConnection(false);
+    throw new ApiError(OFFLINE_MESSAGE, 0);
+  }
+  markConnection(true);
+  const text = await res.text().catch(() => '');
+  let data: any = text;
+  try { data = text ? JSON.parse(text) : null; } catch { /* plain text */ }
+  if (!res.ok) {
+    const err = new ApiError(errorText(res.status, data), res.status);
+    (err as any).data = data;
+    throw err;
+  }
+  return data as T;
+}
+
+export interface DesktopSaveResult {
+  saved: boolean;
+  cancelled?: boolean;
+  path?: string;
+  filename?: string;
+}
+
+export async function saveBlobDesktop(blob: Blob, filename: string): Promise<DesktopSaveResult> {
+  const fd = new FormData();
+  fd.append('file', blob, filename);
+  fd.append('filename', filename);
+  let res: Response;
+  try {
+    res = await fetch('/api/desktop/save-upload', {
+      method: 'POST',
+      headers: { 'X-MiliKara-Desktop': '1' },
+      body: fd,
+    });
+  } catch {
+    markConnection(false);
+    throw new ApiError(OFFLINE_MESSAGE, 0);
+  }
+  markConnection(true);
+  const text = await res.text().catch(() => '');
+  let data: any = text;
+  try { data = text ? JSON.parse(text) : null; } catch { /* plain text */ }
+  if (!res.ok) throw new ApiError(errorText(res.status, data), res.status);
+  return data as DesktopSaveResult;
+}
+
+export async function revealInDesktop(path: string): Promise<void> {
+  await desktopPost('/api/desktop/reveal', { path });
+}
+
+export async function applyDesktopUpdate(): Promise<{ updated: boolean; version: string; tag?: string; message?: string }> {
+  return desktopPost('/api/desktop/update');
+}
+
+export async function rollbackDesktopUpdate(): Promise<{ rolled_back: boolean; target_version: string }> {
+  return desktopPost('/api/desktop/rollback');
+}
+
+export async function restartDesktopApp(): Promise<{ ok: boolean; restarting: boolean }> {
+  return desktopPost('/api/desktop/restart');
+}
+
 /**
  * Download a server file without leaving the page: failures become a readable
- * error instead of a JSON page.  Text exports are fetched and saved from a
- * blob; big files (videos, WAV, packages) are checked first and then handed to
- * the browser's own download (so they are never held in memory).
+ * error instead of a JSON page.  In desktop window mode, opens the native OS
+ * Save-As dialog on the local machine; in browsers, text exports are saved from
+ * a blob and big files are streamed by the browser.
  */
-export async function downloadFile(url: string, opts: { big?: boolean; filename?: string; check?: boolean } = {}): Promise<void> {
+export async function downloadFile(
+  url: string,
+  opts: { big?: boolean; filename?: string; check?: boolean } = {},
+): Promise<DesktopSaveResult | void> {
+  if (_desktopMode) {
+    return desktopPost<DesktopSaveResult>('/api/desktop/save', {
+      url,
+      filename: opts.filename ?? null,
+    });
+  }
   if (opts.check === false) {
     // generated on request (a project package): checking first would build it twice
     clickDownload(url, opts.filename ?? '');

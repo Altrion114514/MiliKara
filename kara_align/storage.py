@@ -324,6 +324,8 @@ _ALIGNMENT_LABELS = {
     "models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn":
         "默认对齐模型（mms-ja，也用于听音注音的词典声学打分）",
 }
+_SEPARATION_INDEX_FILES = {"download_checks.json", "vr_model_data.json", "mdx_model_data.json"}
+_MODEL_WEIGHT_SUFFIXES = (".ckpt", ".onnx", ".th", ".pth", ".pt", ".bin", ".safetensors")
 
 
 def _model_entry(entry_id: str, category: str, label: str, paths: list[Path], *, deletable: bool = True) -> dict:
@@ -333,7 +335,8 @@ def _model_entry(entry_id: str, category: str, label: str, paths: list[Path], *,
             "size": sum(size_of(p) for p in existing), "deletable": deletable}
 
 
-def _separation_model_entries(sep_dir: Path) -> list[dict]:
+def _separation_model_entries(sep_dir: Path, *, deletable: bool = True,
+                              id_prefix: str = "", label_suffix: str = "") -> list[dict]:
     out: list[dict] = []
     claimed: set[str] = set()
 
@@ -345,7 +348,8 @@ def _separation_model_entries(sep_dir: Path) -> list[dict]:
                     paths.append(candidate)
                     claimed.add(candidate.name)
         if paths:
-            out.append(_model_entry(entry_id, "separation", label, paths))
+            out.append(_model_entry(f"{id_prefix}{entry_id}", "separation", f"{label}{label_suffix}",
+                                    paths, deletable=deletable))
 
     for name, label in _SEPARATION_LABELS.items():
         if (sep_dir / name).exists():
@@ -372,12 +376,25 @@ def _separation_model_entries(sep_dir: Path) -> list[dict]:
             if p.is_file() and not p.name.startswith(".") and p.name not in claimed]
     if rest:
         rest.sort(key=lambda p: p.name)
-        out.append(_model_entry("separation/index", "separation",
-                                "分离模型索引与配置文件（可删，会自动重新下载）", rest))
+        index = [p for p in rest if p.name in _SEPARATION_INDEX_FILES]
+        if index:
+            idx_label = ("分离模型索引与配置文件（可删，会自动重新下载）"
+                         if deletable else f"分离模型索引与配置文件{label_suffix}")
+            out.append(_model_entry(f"{id_prefix}separation/index", "separation",
+                                    idx_label, index, deletable=deletable))
+        for p in rest:
+            if p.name in _SEPARATION_INDEX_FILES:
+                continue
+            label = (f"{p.name}（不在内置预设中，删除后不会自动重新下载）"
+                     if p.name.lower().endswith(_MODEL_WEIGHT_SUFFIXES)
+                     else f"{p.name}（未识别的文件；内置预设需要时会自动重新下载）")
+            out.append(_model_entry(f"{id_prefix}separation/custom/{p.name}", "separation",
+                                    f"{label}{label_suffix}", [p], deletable=deletable))
     return out
 
 
-def _asr_model_entries(asr_dir: Path) -> list[dict]:
+def _asr_model_entries(asr_dir: Path, *, deletable: bool = True,
+                       id_prefix: str = "", label_suffix: str = "") -> list[dict]:
     labels: dict[str, str] = {}
     try:
         from .reading import asr
@@ -395,39 +412,55 @@ def _asr_model_entries(asr_dir: Path) -> list[dict]:
         for d in sorted(asr_dir.iterdir(), key=lambda p: p.name):
             if d.name.startswith(".") or not d.is_dir():
                 continue
-            out.append(_model_entry(f"asr/{d.name}", "asr", labels.get(d.name, d.name), [d]))
+            out.append(_model_entry(f"{id_prefix}asr/{d.name}", "asr",
+                                    f"{labels.get(d.name, d.name)}{label_suffix}", [d], deletable=deletable))
     return out
 
 
-def _alignment_model_entries(align_dir: Path) -> list[dict]:
+def _alignment_model_entries(align_dir: Path, *, deletable: bool = True,
+                             id_prefix: str = "", label_suffix: str = "") -> list[dict]:
     out = []
     if align_dir.is_dir():
         for d in sorted(align_dir.iterdir(), key=lambda p: p.name):
             if d.name.startswith(".") or not d.is_dir():
                 continue
-            out.append(_model_entry(f"alignment/{d.name}", "alignment",
-                                    _ALIGNMENT_LABELS.get(d.name, d.name), [d]))
+            out.append(_model_entry(f"{id_prefix}alignment/{d.name}", "alignment",
+                                    f"{_ALIGNMENT_LABELS.get(d.name, d.name)}{label_suffix}", [d],
+                                    deletable=deletable))
     return out
 
 
-def model_entries() -> list[dict]:
-    root = store.models_dir()
+def _collect_models_under(root: Path, *, deletable: bool = True,
+                          id_prefix: str = "", label_suffix: str = "") -> list[dict]:
     entries: list[dict] = []
+    if not root.is_dir():
+        return entries
     for sub in ("separation", "asr", "alignment"):
         d = root / sub
         if not d.is_dir():
             continue
         if sub == "separation":
-            entries += _separation_model_entries(d)
+            entries += _separation_model_entries(d, deletable=deletable, id_prefix=id_prefix, label_suffix=label_suffix)
         elif sub == "asr":
-            entries += _asr_model_entries(d)
+            entries += _asr_model_entries(d, deletable=deletable, id_prefix=id_prefix, label_suffix=label_suffix)
         else:
-            entries += _alignment_model_entries(d)
+            entries += _alignment_model_entries(d, deletable=deletable, id_prefix=id_prefix, label_suffix=label_suffix)
     known = {"separation", "asr", "alignment"}
     for p in sorted(root.iterdir(), key=lambda x: x.name):
         if p.name in known or p.name.startswith("."):
             continue
-        entries.append(_model_entry(f"other/{p.name}", "other", p.name, [p]))
+        entries.append(_model_entry(f"{id_prefix}other/{p.name}", "other",
+                                    f"{p.name}{label_suffix}", [p], deletable=deletable))
+    return entries
+
+
+def model_entries() -> list[dict]:
+    root = store.models_dir()
+    entries = _collect_models_under(root, deletable=True)
+    bundled = store.bundled_models_dir()
+    if bundled is not None:
+        entries += _collect_models_under(bundled, deletable=False,
+                                         id_prefix="bundled/", label_suffix=" · 应用内置基础模型")
     entries.sort(key=lambda e: (_MODEL_CATEGORIES.get(e["category"], 9), -e["size"], e["label"]))
     return entries
 
@@ -453,9 +486,11 @@ def models_usage() -> dict:
         root = store.models_dir()
     except OSError:
         return {"size": 0, "path": None, "items": []}
+    bundled = store.bundled_models_dir()
     entries = model_entries()
     items = [{k: e[k] for k in ("id", "category", "label", "path", "size", "deletable")} for e in entries]
-    return {"size": size_of(root), "path": str(root), "items": items}
+    total = size_of(root) + (size_of(bundled) if bundled is not None else 0)
+    return {"size": total, "path": str(root), "items": items}
 
 
 def disk() -> dict:

@@ -187,6 +187,22 @@ def test_models_are_listed_separately_and_can_be_deleted(tmp_path, monkeypatch):
     assert c.post("/api/storage/models/delete", json={"models": []}).status_code == 422
 
 
+def test_unrecognized_separation_weights_are_not_grouped_with_index(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    sep = root / "separation"
+    sep.mkdir(parents=True)
+    (sep / "download_checks.json").write_text("{}", encoding="utf-8")
+    custom = sep / "custom-voice.ckpt"
+    custom.write_bytes(b"w" * 42)
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(root))
+    entries = {e["id"]: e for e in storage.model_entries()}
+    assert entries["separation/index"]["size"] == 2
+    custom_entry = entries["separation/custom/custom-voice.ckpt"]
+    assert custom_entry["size"] == 42
+    assert "不会自动重新下载" in custom_entry["label"]
+    assert "custom-voice.ckpt" not in entries["separation/index"]["path"]
+
+
 def test_deleting_models_is_refused_while_busy(tmp_path, monkeypatch):
     c, ws, h = _setup(tmp_path, monkeypatch)
     root = tmp_path / "models"

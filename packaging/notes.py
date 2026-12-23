@@ -29,6 +29,33 @@ def render(platform: str, variant: str | None, version: str) -> str:
     return text.replace("@VERSION@", version).replace("@VARIANT_LABEL@", label).replace("@VARIANT_NOTE@", note)
 
 
+def render_macos_dmg(version: str) -> str:
+    return f"""MiliKara（macOS · Apple 芯片）桌面安装版  {version}
+======================================================
+
+用一首歌和它的歌词，做出逐字扫光的日语卡拉OK视频。
+项目主页和完整教程：https://github.com/BilyHurington/MiliKara
+
+一、安装与首次打开
+1. 将本磁盘映像窗口中的「MiliKara」图标拖入旁边的「Applications（应用程序）」文件夹。
+2. 由于本项目为免费开源软件（未购买 Apple 付费商业公证），首次从网络下载打开时，macOS 会提示“无法验证开发者 / 未打开 MiliKara”：
+   - 最简方法：拖入应用程序后，直接双击本窗口里的「首次打开修复（解除系统拦截）.command」，按提示完成即可；
+   - 或在「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+   完成一次后，今后在启动台（Launchpad）或应用程序中直接点击图标即可秒开。
+
+二、说明
+- 需要：Apple 芯片的 Mac（M1 及以后），macOS 14.8.5（Sonoma）或更新版本（含 macOS 15、26）。
+- 开箱离线可用：应用内已自带 Python 运行环境、ffmpeg（含 libass 字幕渲染）、中日文字体 Noto Sans CJK、彩色 Emoji 字体，以及默认对齐模型和 MelBand RoFormer 人声分离模型。
+- 数据与模型安全保留：你的打轴项目、字幕预设，以及后续在软件里额外下载的其他分离/听音模型均保存在用户目录 ~/.kara_align 下。日后拖入新版 MiliKara.app 覆盖升级时，已有项目和额外下载的 10GB+ 模型均不会丢失。
+- 一键增量热更新：有新版本时，可在软件「设置 → 关于/更新」中点击“一键增量更新”（通常仅需下载约 1 MB 程序包，自动重启生效）。
+- 命令行入口：/Applications/MiliKara.app/Contents/MacOS/milikara-cli --help
+
+三、许可
+- MiliKara 本身：MIT；对齐模型：CC-BY-NC-SA-4.0（非商用）；自带字体：SIL OFL 1.1；ffmpeg：GPL v3。
+- 请只处理你有权使用的音视频和歌词。
+"""
+
+
 def encode(platform: str, text: str) -> bytes:
     if platform == "windows":
         return "﻿".encode() + text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")

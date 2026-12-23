@@ -5,7 +5,10 @@ import { cn } from '@/lib/format';
 import { useUpdate } from '@/store/update';
 import { Tip } from '@/components/ui';
 
-export function updateHowTo(info: { portable?: boolean; updater?: string | null }) {
+export function updateHowTo(info: { portable?: boolean; updater?: string | null; in_app_update?: boolean }) {
+  if (info.in_app_update) {
+    return '在「设置 → 关于」中点“一键增量更新”即可：只下载约 1 MB 程序包，重启应用即生效，项目和已下载模型都会保留。';
+  }
   return info.portable
     ? `关闭 MiliKara 后，双击文件夹里的 ${info.updater ?? '更新.bat'} 即可更新：只下载有变化的部分，项目和设置都会保留。`
     : '在项目目录运行 git pull，再重新执行一次安装命令。';

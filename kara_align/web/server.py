@@ -5,9 +5,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 from urllib.parse import quote, urlsplit
@@ -311,11 +313,20 @@ class VideoDownloadBody(BaseModel):
     dir: Optional[str] = None  # where to save; empty = the default Source folder
 
 
+class DesktopSaveBody(BaseModel):
+    url: str = Field(min_length=5, max_length=2000)
+    filename: Optional[str] = Field(default=None, max_length=255)
+
+
+class DesktopRevealBody(BaseModel):
+    path: str = Field(min_length=1, max_length=2000)
+
+
 # ---------------------------------------------------------------------------
 
 
 def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
-               allowed_hosts: Optional[set[str]] = None) -> FastAPI:
+               allowed_hosts: Optional[set[str]] = None, *, desktop: bool = False) -> FastAPI:
     """``allowed_hosts``: host names accepted besides this computer's own (``serve --allow-host``)."""
     from contextlib import asynccontextmanager
 
@@ -341,10 +352,14 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         tq.shutdown()
         jm.shutdown()
 
+    desktop_mode = bool(desktop) or os.environ.get("MILIKARA_DESKTOP") == "1"
     app = FastAPI(title="MiliKara", version=__version__, lifespan=lifespan)
     app.state.workspace = ws
     app.state.jobs = jm
     app.state.tasks = tq
+    app.state.desktop = desktop_mode
+    app.state.request_exit = None
+    app.state.desktop_saved_paths = set()
 
     @app.exception_handler(S.ServiceError)
     async def _service_error(_req: Request, exc: S.ServiceError):
@@ -460,9 +475,12 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             sep_ok = True
         except Exception:
             sep_ok = False
+        from ..desktop_update import detect_install_mode
         from ..reading import asr
         return {
             "version": __version__,
+            "desktop": desktop_mode,
+            "install_mode": detect_install_mode(),
             "backends": list_backends(),
             "separation_presets": preset_dicts(),
             "separation_available": sep_ok,
@@ -514,86 +532,22 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
                         raise HTTPException(409, f"极简模式任务「{t.name or t.media_filename}」正在使用语音识别模型，请等待完成或取消后再操作")
 
     def _pick_local_folder() -> Optional[str]:
-        import subprocess
-        import sys
+        from . import dialogs
 
         try:
-            if sys.platform == "darwin":
-                res = subprocess.run(
-                    [
-                        "osascript",
-                        "-e",
-                        'tell application "System Events" to activate',
-                        "-e",
-                        'POSIX path of (choose folder with prompt "选择离线 ASR 模型文件夹")',
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if res.returncode == 0:
-                    return res.stdout.lstrip("\ufeff").strip() or None
-                if "-128" in (res.stderr or "") or "User canceled" in (res.stderr or ""):
-                    return None
-                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
-            if os.name == "nt":
-                sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
-                ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
-                ps_script = (
-                    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
-                    "Add-Type -AssemblyName System.Windows.Forms\n"
-                    "$owner = New-Object System.Windows.Forms.Form\n"
-                    "$owner.TopMost = $true\n"
-                    "$owner.ShowInTaskbar = $false\n"
-                    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog\n"
-                    '$dlg.Description = "选择离线 ASR 模型文件夹"\n'
-                    "$dlg.ShowNewFolderButton = $false\n"
-                    "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {\n"
-                    "  Write-Output $dlg.SelectedPath\n"
-                    "}\n"
-                    "$owner.Dispose()\n"
-                )
-                res = subprocess.run(
-                    [ps_exe, "-NoProfile", "-STA", "-Command", ps_script],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=120,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if res.returncode == 0:
-                    return res.stdout.lstrip("\ufeff").strip() or None
-                raise HTTPException(400, "无法打开系统文件夹选择窗口，请直接粘贴模型目录路径")
-            for cmd in (
-                ["zenity", "--file-selection", "--directory", "--title=选择离线 ASR 模型文件夹"],
-                ["kdialog", "--getexistingdirectory", str(Path.home())],
-            ):
-                if shutil.which(cmd[0]):
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-                    if res.returncode == 0:
-                        return res.stdout.lstrip("\ufeff").strip() or None
-                    if res.returncode == 1:
-                        return None
-            raise HTTPException(400, "当前环境不支持系统弹窗选文件夹，请直接粘贴本地目录路径")
+            return dialogs.pick_directory("选择离线 ASR 模型文件夹", strict=True)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(400, "选择文件夹超时，请重试或直接粘贴本地目录路径") from exc
+        except dialogs.DialogUnavailableError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     def _open_local_folder(target: Path) -> None:
-        import subprocess
-        import sys
+        from . import dialogs
 
-        target.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "darwin":
-            subprocess.Popen(["open", str(target)])
-        elif os.name == "nt":
-            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
-            explorer_exe = str(Path(sys_root) / "explorer.exe")
-            subprocess.Popen([explorer_exe, str(target)])
-        elif shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(target)])
-        else:
-            raise HTTPException(400, f"无法自动打开文件夹，请手动前往：{target}")
+        try:
+            dialogs.open_directory(target)
+        except dialogs.DialogUnavailableError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/asr/presets")
     def asr_presets():
@@ -754,6 +708,236 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if not refresh and not app_settings.load().check_updates:
             return {"enabled": False, "current": updates.__version__}
         return {"enabled": True, **updates.check(force=bool(refresh))}
+
+    # ------------------------------------------------------------------ desktop host integration
+
+    def _require_desktop_mutation(request: Request, *, host_token_only: bool = False) -> None:
+        import hmac
+
+        _require_local_client(request)
+        if not app.state.desktop:
+            raise HTTPException(403, "此接口仅在桌面应用模式下可用")
+        expected = os.environ.get("MILIKARA_DESKTOP_TOKEN", "").strip()
+        got = (request.headers.get("x-milikara-desktop-token") or "").strip()
+        if expected and got and hmac.compare_digest(got, expected):
+            return
+        if host_token_only:
+            if expected:
+                raise HTTPException(403, "桌面宿主令牌无效")
+            return
+        if request.headers.get("x-milikara-desktop") == "1":
+            return
+        raise HTTPException(403, "缺少桌面客户端请求头")
+
+    @app.get("/api/desktop/busy")
+    def desktop_busy(request: Request):
+        _require_local_client(request)
+        job_labels = {
+            "align": "逐字对齐",
+            "separate": "人声分离",
+            "separation-range-preview": "局部二次分离",
+            "separation-range-apply": "应用局部分离",
+            "burn": "卡拉OK视频烧录",
+            "ai": "AI 注音",
+            "audio-readings": "本地听音注音",
+            "calibrate": "自动匹配偏移",
+            "asr-download": "下载语音识别模型",
+            "asr-import": "导入语音识别模型",
+            "app-update": "应用增量更新",
+        }
+        active: list[str] = []
+        for j in jm.list():
+            if j.status in ("queued", "running"):
+                active.append(job_labels.get(j.kind, j.kind))
+        for t in tq.snapshot():
+            if t.status == "running":
+                active.append(f"极简模式任务「{t.name or t.media_filename}」")
+        unique = list(dict.fromkeys(active))
+        return {"busy": bool(unique), "count": len(active), "tasks": unique}
+
+    @app.post("/api/desktop/shutdown")
+    def desktop_shutdown(request: Request):
+        from starlette.background import BackgroundTask
+
+        _require_desktop_mutation(request, host_token_only=True)
+        req_exit = getattr(app.state, "request_exit", None)
+
+        def _do_stop() -> None:
+            if callable(req_exit):
+                req_exit(0)
+
+        return JSONResponse({"ok": True}, background=BackgroundTask(_do_stop))
+
+    @app.post("/api/desktop/restart")
+    def desktop_restart(request: Request):
+        from starlette.background import BackgroundTask
+
+        from ..desktop_update import RESTART_EXIT_CODE
+
+        _require_desktop_mutation(request)
+        req_exit = getattr(app.state, "request_exit", None)
+
+        def _do_restart() -> None:
+            if callable(req_exit):
+                req_exit(RESTART_EXIT_CODE)
+
+        return JSONResponse({"ok": True, "restarting": callable(req_exit)}, background=BackgroundTask(_do_restart))
+
+    @app.post("/api/desktop/save")
+    async def desktop_save(request: Request, body: DesktopSaveBody):
+        """Stream an internal ``/api/...`` export directly to a user-chosen local path via native OS Save-As dialog."""
+        import httpx
+
+        from .. import settings as app_settings
+        from . import dialogs
+
+        _require_desktop_mutation(request)
+        parsed = urlsplit(body.url.strip())
+        if parsed.scheme or parsed.netloc or not parsed.path.startswith("/api/") or parsed.path.startswith("/api/desktop/"):
+            raise HTTPException(400, "无效的内部导出地址")
+
+        default_dir: Optional[Path] = None
+        try:
+            cfg_dir = (app_settings.load().simple.export_dir or "").strip()
+            if cfg_dir and Path(cfg_dir).expanduser().is_dir():
+                default_dir = Path(cfg_dir).expanduser()
+        except Exception:
+            default_dir = None
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            async with client.stream("GET", body.url.strip(), headers={"host": "127.0.0.1"}, timeout=600.0) as resp:
+                if resp.status_code >= 400:
+                    raw = (await resp.aread()).decode("utf-8", errors="replace")
+                    detail = raw
+                    try:
+                        data = json.loads(raw)
+                        if isinstance(data, dict) and data.get("detail"):
+                            detail = str(data["detail"])
+                    except Exception:
+                        pass
+                    raise HTTPException(resp.status_code, detail or "导出失败")
+
+                suggested = (
+                    (Path(body.filename).name if body.filename else None)
+                    or _filename_from_content_disposition(resp.headers.get("content-disposition"))
+                    or Path(parsed.path).name
+                    or "export"
+                )
+                try:
+                    def _ask_save() -> Optional[Path]:
+                        with _pick_lock:
+                            return dialogs.pick_save_file(suggested, "保存导出文件", default_dir)
+
+                    dest = await run_in_threadpool(_ask_save)
+                except dialogs.DialogUnavailableError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+
+                if dest is None:
+                    return {"saved": False, "cancelled": True}
+
+                dest = dest.expanduser()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_part = dest.with_name(f".{dest.name}.part-{os.getpid()}-{time.time_ns()}")
+                try:
+                    with open(tmp_part, "wb") as f:
+                        async for chunk in resp.aiter_bytes(1 << 20):
+                            f.write(chunk)
+                    os.replace(tmp_part, dest)
+                except BaseException:
+                    tmp_part.unlink(missing_ok=True)
+                    raise
+
+        resolved = dest.resolve()
+        if len(app.state.desktop_saved_paths) > 500:
+            app.state.desktop_saved_paths.clear()
+        app.state.desktop_saved_paths.add(resolved)
+        return {"saved": True, "cancelled": False, "path": str(resolved), "filename": resolved.name}
+
+    @app.post("/api/desktop/save-upload")
+    async def desktop_save_upload(request: Request, file: UploadFile = File(...), filename: Optional[str] = Form(None)):
+        """Save an in-memory client Blob (such as converted NCM audio) via native OS Save-As dialog."""
+        from . import dialogs
+
+        _require_desktop_mutation(request)
+        suggested = _upload_name(filename or file.filename, "export")
+        try:
+            def _ask_save() -> Optional[Path]:
+                with _pick_lock:
+                    return dialogs.pick_save_file(suggested, "保存文件")
+
+            dest = await run_in_threadpool(_ask_save)
+        except dialogs.DialogUnavailableError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if dest is None:
+            return {"saved": False, "cancelled": True}
+        dest = dest.expanduser()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_part = dest.with_name(f".{dest.name}.part-{os.getpid()}-{time.time_ns()}")
+        try:
+            await _save_upload(file, tmp_part, 2 * 1024**3)
+            os.replace(tmp_part, dest)
+        except BaseException:
+            tmp_part.unlink(missing_ok=True)
+            raise
+        resolved = dest.resolve()
+        app.state.desktop_saved_paths.add(resolved)
+        return {"saved": True, "cancelled": False, "path": str(resolved), "filename": resolved.name}
+
+    @app.post("/api/desktop/reveal")
+    def desktop_reveal(request: Request, body: DesktopRevealBody):
+        from ..project import store
+        from . import dialogs
+
+        _require_desktop_mutation(request)
+        target = Path(body.path).expanduser().resolve()
+        allowed = (
+            target in app.state.desktop_saved_paths
+            or store.inside(Path(ws.root), target)
+            or store.inside(store.home_dir(), target)
+        )
+        if not allowed:
+            raise HTTPException(403, "仅允许定位由 MiliKara 导出或项目目录内的文件")
+        try:
+            dialogs.reveal_file(target)
+        except dialogs.DialogUnavailableError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/desktop/update")
+    async def desktop_apply_update(request: Request):
+        from .. import desktop_update, updates
+
+        _require_desktop_mutation(request)
+        if desktop_update.detect_install_mode() != "installed":
+            raise HTTPException(400, "当前运行模式不是桌面安装版（便携版请使用目录内的更新程序）")
+        try:
+            out = await run_in_threadpool(desktop_update.apply_overlay_update)
+        except desktop_update.DesktopUpdateError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": str(exc),
+                    "requires_full_installer": exc.requires_full_installer,
+                    "url": exc.url,
+                },
+            )
+        with updates._lock:
+            updates._cache.clear()
+        return out
+
+    @app.post("/api/desktop/rollback")
+    async def desktop_rollback_update(request: Request):
+        from .. import desktop_update, updates
+
+        _require_desktop_mutation(request)
+        try:
+            out = await run_in_threadpool(desktop_update.rollback_overlay)
+        except desktop_update.DesktopUpdateError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        with updates._lock:
+            updates._cache.clear()
+        return out
 
     @app.get("/api/ai/providers")
     def ai_providers(refresh: int = 0):
@@ -2214,36 +2398,26 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
 def _pick_dir() -> Optional[str]:
     """The folder picked in the OS's dialog; None when cancelled or no dialog is available."""
+    from . import dialogs
+
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        try:
-            # cancel returns "": that is the user's answer, not a failure — no fallback dialog
-            return filedialog.askdirectory(parent=root) or None
-        finally:
-            root.destroy()
+        return dialogs.pick_directory("选择文件夹", strict=False)
     except Exception:
-        pass  # tkinter unavailable (no display / not installed): try the PowerShell dialog below
-    import sys
-    if sys.platform == "win32":
-        try:
-            import subprocess
+        return None
 
-            ps = ("Add-Type -AssemblyName System.Windows.Forms; "
-                  "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-                  "if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }")
-            out = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
-                                 capture_output=True, text=True, timeout=300)
-            path = out.stdout.strip()
-            if path:
-                return path
-        except Exception:
-            pass
-    return None
+
+def _filename_from_content_disposition(cd: Optional[str]) -> Optional[str]:
+    from urllib.parse import unquote
+
+    if not cd:
+        return None
+    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8'')?([^;]+)", cd, re.I)
+    if m_star:
+        val = unquote(m_star.group(1).strip().strip('"'))
+        if val:
+            return Path(val).name
+    m = re.search(r'filename\s*=\s*"?([^";]+)"?', cd, re.I)
+    return Path(m.group(1).strip()).name if m else None
 
 
 def _upload_name(filename: Optional[str], default: str) -> str:

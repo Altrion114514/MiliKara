@@ -216,6 +216,28 @@ def fix_stem_length(stem: np.ndarray, original_len: int, leading_padding: int = 
 _OLD_MODEL_DIRS = [Path("/tmp/audio-separator-models")]
 
 
+def bundled_separation_dir() -> Optional[Path]:
+    from ..project.store import bundled_models_dir
+
+    return bundled_models_dir("separation")
+
+
+def _model_present_in(d: Path, name: Optional[str]) -> bool:
+    if not name:
+        return True
+    if name == "htdemucs_ft.yaml":
+        try:
+            ids = re.findall(r"[0-9a-f]{8}", (d / name).read_text(encoding="utf-8"))
+        except OSError:
+            return False
+        return bool(ids) and all(
+            any(f.is_file() and f.stat().st_size > 0 for f in d.glob(f"{i}*.th")) for i in ids)
+    try:
+        return (d / name).stat().st_size > 0
+    except OSError:
+        return False
+
+
 def models_dir() -> Path:
     """The separation models: ``<models>/separation`` (store.models_dir), passed to the separator
     explicitly.  A model is downloaded there the first time it is used; models found in the old
@@ -224,9 +246,12 @@ def models_dir() -> Path:
     from ..project.store import home_dir, models_dir as root
 
     d = root("separation")
+    bundled = bundled_separation_dir()
     for old in [*_OLD_MODEL_DIRS, home_dir() / "models" / "separation"]:
         try:
             if not old.is_dir() or old.resolve() == d.resolve():
+                continue
+            if bundled is not None and old.resolve() == bundled.resolve():
                 continue
             files = [f for f in old.iterdir() if f.is_file()]
         except OSError:
@@ -241,6 +266,28 @@ def models_dir() -> Path:
                 os.replace(tmp, dest)
             except OSError:
                 pass  # left where it is: downloaded again when needed
+    return d
+
+
+def model_dir_for(model_filename: Optional[str]) -> Path:
+    """Directory passed to ``Separator(model_file_dir=...)`` for ``model_filename``: the writable
+    models directory when present there or needing download, or the read-only bundled models
+    directory of an installed desktop app when the weight is shipped inside the bundle."""
+    d = models_dir()
+    if model_filename and _model_present_in(d, model_filename):
+        return d
+    bundled = bundled_separation_dir()
+    if (bundled is not None and model_filename and _model_present_in(bundled, model_filename)
+            and (bundled / "download_checks.json").is_file()):
+        return bundled
+    if bundled is not None:
+        for idx_name in ("download_checks.json", "vr_model_data.json", "mdx_model_data.json"):
+            src, dst = bundled / idx_name, d / idx_name
+            if src.is_file() and not dst.exists():
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
     return d
 
 
@@ -457,7 +504,7 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
     started = time.monotonic()
     span1 = 0.5 if p.cleanup_model_filename else 0.85
     args = {"input": str(decoded), "out_dir": str(raw_dir), "model_filename": p.model_filename,
-            "sample_rate": sr, "device": device, "model_dir": str(models_dir())}
+            "sample_rate": sr, "device": device, "model_dir": str(model_dir_for(p.model_filename))}
     if progress:
         notes = [p.architecture, f"设备 {device}"]
         if p.pitch_down_semitones:
@@ -526,7 +573,7 @@ def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=No
         write_wav(cleanup_in, stems["instrumental"], sr, subtype="FLOAT")
         cargs = {"input": str(cleanup_in), "out_dir": str(cleanup_raw),
                  "model_filename": p.cleanup_model_filename, "sample_rate": sr,
-                 "device": device, "model_dir": str(models_dir())}
+                 "device": device, "model_dir": str(model_dir_for(p.cleanup_model_filename))}
         cfiles = _run_child(cargs, cancel, progress, stall_s, python, device, "二次清理", 0.58, 0.32)
         cv_raw, ci_raw, cothers = _classify_outputs(cfiles, cleanup_raw)
         if ci_raw is None:
@@ -608,33 +655,20 @@ _PRESET_DOWNLOAD_MB: dict[str, int] = {
 
 def is_preset_downloaded(p: SeparationPreset, directory: Optional[Path] = None) -> bool:
     """Whether the model weights this preset needs are already on disk."""
-    d = directory or models_dir()
-
-    def present(name: Optional[str]) -> bool:
-        if not name:
-            return True
-        try:
-            return (d / name).stat().st_size > 0
-        except OSError:
-            return False
-
-    if p.model_filename == "htdemucs_ft.yaml":
-        # Demucs downloads its weights as <id>.th files listed in the yaml
-        try:
-            ids = re.findall(r"[0-9a-f]{8}", (d / p.model_filename).read_text(encoding="utf-8"))
-        except OSError:
-            return False
-        return bool(ids) and all(
-            any(f.is_file() and f.stat().st_size > 0 for f in d.glob(f"{i}*.th")) for i in ids)
-    return present(p.model_filename) and present(p.cleanup_model_filename)
+    if directory is not None:
+        return _model_present_in(directory, p.model_filename) and _model_present_in(directory, p.cleanup_model_filename)
+    dirs = [models_dir()]
+    if (b := bundled_separation_dir()) is not None:
+        dirs.append(b)
+    return (any(_model_present_in(cand, p.model_filename) for cand in dirs)
+            and any(_model_present_in(cand, p.cleanup_model_filename) for cand in dirs))
 
 
 def preset_dicts() -> list[dict]:
-    d = models_dir()
     out = []
     for p in PRESETS:
         item = asdict(p)
-        item["downloaded"] = is_preset_downloaded(p, d)
+        item["downloaded"] = is_preset_downloaded(p)
         item["download_mb"] = _PRESET_DOWNLOAD_MB.get(p.name)
         out.append(item)
     return out

@@ -4,7 +4,7 @@
 import { Download, FileMusic, Music2 } from 'lucide-react';
 import { useState } from 'react';
 import { Button, DropZone, Field, Select } from '@/components/ui';
-import { convertNcm } from '@/lib/api';
+import { convertNcm, isDesktopMode, saveBlobDesktop } from '@/lib/api';
 import { fmtBytes, fmtMs } from '@/lib/format';
 import { run, toast } from '@/store/app';
 
@@ -65,6 +65,13 @@ export function NcmConvertCard({ onUseOriginal, saveDir }: { onUseOriginal?: (fi
 
   const download = () => {
     if (!result?.blob) return;
+    if (isDesktopMode()) {
+      void run(async () => {
+        const out = await saveBlobDesktop(result.blob!, result.filename);
+        if (out.saved) toast('ok', '已保存文件', out.path ?? out.filename);
+      }, '保存失败');
+      return;
+    }
     const href = URL.createObjectURL(result.blob);
     const a = document.createElement('a');
     a.href = href;

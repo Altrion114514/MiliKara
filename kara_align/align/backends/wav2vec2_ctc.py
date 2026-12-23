@@ -81,16 +81,22 @@ def resolve_device(device: str) -> str:
 
 
 def model_cache_dir(model_id: str) -> Optional[str]:
-    """Where a Hub model is kept: ``<models>/alignment`` (store.models_dir), in the Hub's own layout,
+    """Where a Hub model is kept: ``<models>/alignment`` (store.models_dir), or the read-only bundled
+    models directory of an installed desktop app when already shipped there, in the Hub's own layout,
     passed to the loader explicitly.  The first time, a copy already in the default Hugging Face
     cache is copied over (copied, not moved: other programs may use it).  A local folder given as
     the model is used as it is (None)."""
     if Path(model_id).expanduser().exists():
         return None
-    from ...project.store import models_dir
+    from ...project.store import bundled_models_dir, models_dir
 
     d = models_dir("alignment")
     name = "models--" + model_id.replace("/", "--")
+    if (d / name).exists():
+        return str(d)
+    bundled = bundled_models_dir("alignment")
+    if bundled is not None and (bundled / name).is_dir():
+        return str(bundled)
     if not (d / name).exists():
         hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
         src = Path(os.environ.get("HF_HUB_CACHE", hf_home / "hub")) / name

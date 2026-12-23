@@ -583,6 +583,8 @@ export interface AudioReadingOutput {
 
 export interface Info {
   version: string;
+  desktop?: boolean;
+  install_mode?: 'installed' | 'portable' | 'source';
   backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
   separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string; downloaded?: boolean; download_mb?: number | null }[];
   separation_available: boolean;
@@ -776,6 +778,14 @@ export interface UpdateInfo {
   /** a portable package (updated with its 更新.bat / 更新.command) */
   portable?: boolean;
   updater?: string | null;
+  install_mode?: 'installed' | 'portable' | 'source';
+  in_app_update?: boolean;
+  overlay?: {
+    bundled_version: string;
+    overlay_version?: string | null;
+    overlay_active: boolean;
+    can_rollback: boolean;
+  } | null;
   url?: string;
   error?: string | null;
 }

@@ -24,7 +24,10 @@ export function DownloadButton({ href, big, check, filename, errorTitle = '下�
     setBusy(true);
     try {
       await before?.();
-      await downloadFile(href, { big, filename, check });
+      const out = await downloadFile(href, { big, filename, check });
+      if (out && out.saved) {
+        toast('ok', '已保存文件', out.path ?? out.filename);
+      }
     } catch (e: any) {
       toast('error', errorTitle, e?.message ?? String(e));
     } finally {
@@ -54,6 +57,9 @@ export function DownloadLink({ href, filename, children, icon, variant = 'primar
         e.preventDefault();
         setBusy(true);
         downloadFile(href, { big: true, filename })
+          .then((out) => {
+            if (out && out.saved) toast('ok', '已保存文件', out.path ?? out.filename);
+          })
           .catch((err: any) => toast('error', '下载失败', err?.message ?? String(err)))
           .finally(() => setBusy(false));
       }}>

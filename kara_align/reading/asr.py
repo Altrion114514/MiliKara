@@ -186,6 +186,11 @@ def asr_cache_dir(model_id: str) -> Optional[Path]:
             return None
     d = store.models_dir("asr")
     name = _repo_folder_name(model_id)
+    if (d / name).exists():
+        return d
+    bundled = store.bundled_models_dir("asr")
+    if bundled is not None and (bundled / name).is_dir():
+        return bundled
     if not (d / name).exists():
         hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
         src = Path(os.environ.get("HF_HUB_CACHE", hf_home / "hub")) / name
@@ -520,28 +525,34 @@ def find_local_snapshot_with_source(model_id: str) -> tuple[Optional[Path], Opti
             linked_missing = True
 
     d = store.models_dir("asr")
+    bundled = store.bundled_models_dir("asr")
     if preset is not None:
         short_name = model_id.rsplit("/", 1)[-1] if "/" in model_id else model_id
-        for flat_name in (preset.name, short_name):
-            cand_root = d / flat_name
-            try:
-                if cand_root.is_dir():
-                    resolved = _resolve_candidate_dir(cand_root)
-                    if resolved is not None and _snapshot_has_weights(resolved) and _config_compatible_with_preset(resolved, preset.name):
-                        return resolved, "local"
-            except OSError:
-                continue
+        for root_dir, src_tag in ((d, "local"), *(([(bundled, "bundled")] if bundled is not None else []))):
+            for flat_name in (preset.name, short_name):
+                cand_root = root_dir / flat_name
+                try:
+                    if cand_root.is_dir():
+                        resolved = _resolve_candidate_dir(cand_root)
+                        if resolved is not None and _snapshot_has_weights(resolved) and _config_compatible_with_preset(resolved, preset.name):
+                            return resolved, src_tag
+                except OSError:
+                    continue
 
     repo = _repo_folder_name(model_id)
     hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
     hf_hub = Path(os.environ.get("HF_HUB_CACHE", hf_home / "hub"))
-    for snaps in (d / repo / "snapshots", hf_hub / repo / "snapshots"):
+    snap_roots: list[tuple[Path, str]] = [(d / repo / "snapshots", "hf_cache")]
+    if bundled is not None:
+        snap_roots.append((bundled / repo / "snapshots", "bundled"))
+    snap_roots.append((hf_hub / repo / "snapshots", "hf_cache"))
+    for snaps, src_tag in snap_roots:
         try:
             if not snaps.is_dir():
                 continue
             for cand in sorted(snaps.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
                 if _snapshot_has_weights(cand):
-                    return cand, "hf_cache"
+                    return cand, src_tag
         except OSError:
             continue
 

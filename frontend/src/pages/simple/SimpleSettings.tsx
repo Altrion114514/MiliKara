@@ -2,7 +2,7 @@
 
 import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, readableError } from '@/lib/api';
+import { api, applyDesktopUpdate, isDesktopMode, readableError, restartDesktopApp, rollbackDesktopUpdate } from '@/lib/api';
 import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
 import type { AppSettings, AsrDownloadSource, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
 import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
@@ -317,8 +317,17 @@ function StorageCard() {
 /** The version, and whether a newer one is out (asked from GitHub; can be turned off). */
 function UpdateCard({ enabled }: { enabled: boolean }) {
   const info = useUpdate((s) => s.info);
-  const current = useApp((s) => s.info?.version);
+  const appInfo = useApp((s) => s.info);
+  const current = appInfo?.version;
   const [checking, setChecking] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [stagedVersion, setStagedVersion] = useState<string | null>(null);
+  const [fullInstallerNotice, setFullInstallerNotice] = useState<{ message: string; url?: string } | null>(null);
+
+  const canInAppUpdate = Boolean(info?.in_app_update || appInfo?.install_mode === 'installed') && isDesktopMode();
+
   const checkNow = () => run(async () => {
     setChecking(true);
     try {
@@ -329,18 +338,106 @@ function UpdateCard({ enabled }: { enabled: boolean }) {
       setChecking(false);
     }
   }, '检查失败');
+
+  const doInAppUpdate = async () => {
+    setUpdating(true);
+    setFullInstallerNotice(null);
+    try {
+      const res = await applyDesktopUpdate();
+      if (res.updated) {
+        setStagedVersion(res.version);
+        toast('ok', `已更新至 v${res.version}`, '点击“立即重启生效”即可切换到新版本');
+        await loadUpdate(true).catch(() => undefined);
+      } else {
+        toast('ok', res.message ?? '已经是最新版本');
+      }
+    } catch (e: any) {
+      if (e?.data?.requires_full_installer) {
+        setFullInstallerNotice({ message: e.message, url: e.data.url });
+      } else {
+        toast('error', '增量更新失败', readableError(e));
+      }
+    } finally {
+      setUpdating(false);
+    }
+  };
+
+  const doRollback = () => run(async () => {
+    setRollingBack(true);
+    try {
+      const res = await rollbackDesktopUpdate();
+      setStagedVersion(res.target_version);
+      toast('ok', `已退回至 v${res.target_version}`, '点击“立即重启生效”即可恢复');
+      await loadUpdate(true).catch(() => undefined);
+    } finally {
+      setRollingBack(false);
+    }
+  }, '退回版本失败');
+
+  const doRestart = async () => {
+    setRestarting(true);
+    try {
+      await restartDesktopApp();
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        try {
+          const r = await fetch('/api/info', { cache: 'no-store' });
+          if (r.ok) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // still restarting
+        }
+      }
+      window.location.reload();
+    } catch (e) {
+      setRestarting(false);
+      toast('error', '自动重启失败', `${readableError(e)}（请手动关闭并重新打开 MiliKara）`);
+    }
+  };
+
   return (
     <Card>
-      <CardHeader icon={<ArrowUpCircle className="size-4" />} title="更新" description={`当前版本 v${current ?? '…'}${info?.newer && info.latest ? ` · 最新 v${info.latest}` : ''}`} />
+      <CardHeader icon={<ArrowUpCircle className="size-4" />} title="更新" description={`当前版本 v${current ?? '…'}${info?.newer && info.latest ? ` · 最新 v${info.latest}` : ''}${info?.overlay?.overlay_active ? `（热更新层，内置底座 v${info.overlay.bundled_version}）` : ''}`} />
       <CardBody className="space-y-3">
         <Switch checked={enabled} onChange={(v) => void run(() => saveSettings({ check_updates: v }), '保存设置失败')}
           label="打开时检查新版本（只读取 GitHub 上最新版本的版本号）" />
         <div className="flex flex-wrap items-center gap-3">
           <Button size="sm" variant="secondary" loading={checking} onClick={() => void checkNow()}>立即检查</Button>
+          {canInAppUpdate && info?.newer && !stagedVersion && (
+            <Button size="sm" variant="primary" loading={updating} onClick={() => void doInAppUpdate()}>
+              一键增量更新至 v{info.latest}（约 1 MB）
+            </Button>
+          )}
+          {canInAppUpdate && stagedVersion && (
+            <Button size="sm" variant="primary" loading={restarting} onClick={() => void doRestart()}>
+              立即重启生效（v{stagedVersion}）
+            </Button>
+          )}
+          {canInAppUpdate && info?.overlay?.can_rollback && !stagedVersion && (
+            <Button size="sm" variant="ghost" loading={rollingBack} onClick={() => void doRollback()}>
+              退回上一版本
+            </Button>
+          )}
           <DiagnosticsButton size="sm" label="复制诊断信息（反馈问题时附上）" />
           <Button size="sm" variant="ghost" onClick={() => { resetTips(); toast('ok', '使用提示会重新显示'); }}>重新显示使用提示</Button>
-          {info?.newer && <span className="text-xs text-muted">{updateHowTo(info)}</span>}
+          {info?.newer && !stagedVersion && <span className="text-xs text-muted">{updateHowTo(info)}</span>}
         </div>
+        {fullInstallerNotice && (
+          <Callout tone="warn" title="此版本需要下载完整安装包">
+            <div className="space-y-1.5 text-xs">
+              <p>{fullInstallerNotice.message}</p>
+              {fullInstallerNotice.url && (
+                <p>
+                  <a href={fullInstallerNotice.url} target="_blank" rel="noreferrer" className="font-medium text-accent underline">
+                    前往发布页下载最新安装包
+                  </a>
+                </p>
+              )}
+            </div>
+          </Callout>
+        )}
       </CardBody>
     </Card>
   );

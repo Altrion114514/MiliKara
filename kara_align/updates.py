@@ -5,6 +5,7 @@ A portable package (a folder with its own Python and version.json) is updated wi
 更新.command; an installation from source with git pull.
 """
 
+import os
 import sys
 import threading
 import time
@@ -31,6 +32,10 @@ def vkey(v: str) -> tuple:
 def portable_root(executable: Optional[str] = None) -> Optional[Path]:
     """The folder of a portable package this Python belongs to (…/python/python.exe or
     …/python/bin/python3 next to version.json or a launcher), else None."""
+    from .desktop_update import detect_install_mode
+
+    if detect_install_mode(executable) == "installed":
+        return None
     exe = Path(executable or sys.executable)
     for root in (exe.parent.parent, exe.parent.parent.parent):
         if exe.parent.name in ("python", "bin") and (root / "python").is_dir() and any(
@@ -39,16 +44,28 @@ def portable_root(executable: Optional[str] = None) -> Optional[Path]:
     return None
 
 
+def _manifest_url() -> str:
+    base = os.environ.get("MILIKARA_UPDATE_BASE", "").rstrip("/")
+    return f"{base}/latest/download/manifest.json" if base else MANIFEST_URL
+
+
+def _releases_url() -> str:
+    base = os.environ.get("MILIKARA_UPDATE_BASE", "").rstrip("/")
+    return f"{base}/latest" if base else RELEASES_URL
+
+
 def _fetch() -> str:
     import httpx
 
-    r = httpx.get(MANIFEST_URL, timeout=8, follow_redirects=True, headers={"User-Agent": f"MiliKara/{__version__}"})
+    r = httpx.get(_manifest_url(), timeout=8, follow_redirects=True, headers={"User-Agent": f"MiliKara/{__version__}"})
     r.raise_for_status()
     return str(r.json()["version"])
 
 
 def check(force: bool = False) -> dict:
-    """{current, latest, newer, portable, updater, url, error, checked}; ``latest`` None when unknown."""
+    """{current, latest, newer, portable, updater, install_mode, in_app_update, overlay, url, error, checked}."""
+    from .desktop_update import detect_install_mode, overlay_info
+
     with _lock:
         now = time.time()
         fresh = _cache and now - _cache["checked"] < (FRESH_S if _cache.get("latest") else RETRY_S)
@@ -58,10 +75,21 @@ def check(force: bool = False) -> dict:
             except Exception as e:  # offline, GitHub unreachable, no release yet
                 _cache.update(latest=_cache.get("latest"), error=str(e) or type(e).__name__, checked=now)
         latest = _cache.get("latest")
-        root = portable_root()
+        mode = detect_install_mode()
+        root = portable_root() if mode == "portable" else None
         updater = None
         if root is not None:
             updater = "更新.bat" if (root / "python" / "python.exe").exists() else "更新.command"
-        return {"current": __version__, "latest": latest, "newer": bool(latest) and vkey(latest) > vkey(__version__),
-                "portable": root is not None, "updater": updater, "url": RELEASES_URL,
-                "error": _cache.get("error"), "checked": _cache.get("checked")}
+        return {
+            "current": __version__,
+            "latest": latest,
+            "newer": bool(latest) and vkey(latest) > vkey(__version__),
+            "portable": root is not None,
+            "updater": updater,
+            "install_mode": mode,
+            "in_app_update": mode == "installed",
+            "overlay": overlay_info() if mode == "installed" else None,
+            "url": _releases_url(),
+            "error": _cache.get("error"),
+            "checked": _cache.get("checked"),
+        }

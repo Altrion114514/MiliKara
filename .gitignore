@@ -28,6 +28,10 @@ dist/
 frontend/node_modules/
 frontend/*.tsbuildinfo
 
+# desktop native host build output
+desktop/src-tauri/target/
+*.dmg
+
 # third-party tools deployed locally for comparison
 /third_party/
 

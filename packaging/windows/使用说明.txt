@@ -5,13 +5,11 @@ MiliKara（Windows · @VARIANT_LABEL@）离线版  @VERSION@
 项目主页和完整教程：https://github.com/BilyHurington/MiliKara
 
 一、运行
-1. 用 7-Zip（或 Bandizip、WinRAR）解压；分成多个分卷（.7z.001、.7z.002…）时，下载全部分卷后解压 .7z.001 即可。
-   请解压到一个路径较短的文件夹，例如 D:\MiliKara。
-2. 双击 MiliKara.bat。
-   第一次运行时 Windows 可能弹出“Windows 已保护你的电脑”：点“更多信息”→“仍要运行”。
+1. 安装版（Setup.exe）：双击安装完成后，直接双击桌面或开始菜单的 MiliKara 图标即可启动独立桌面窗口。
+   绿色便携版（.7z）：用 7-Zip（或 Bandizip、WinRAR）解压到路径较短的文件夹（例如 D:\MiliKara），双击文件夹里的 MiliKara.exe 即可打开独立桌面窗口（无黑色命令行框；关闭窗口即自动停止后台服务）。
+2. 第一次运行时 Windows 可能弹出“Windows 已保护你的电脑”：点“更多信息”→“仍要运行”。
    防火墙询问时可以拒绝（MiliKara 只在本机使用，不需要局域网访问）。
-3. 黑色窗口里会显示启动信息，十几秒后浏览器自动打开 MiliKara。
-4. 用完关闭那个黑色窗口即可停止。
+3. 若习惯在外部浏览器（Chrome / Edge）中使用，也可双击 MiliKara.bat 启动。
 
 二、说明
 - 需要：64 位 Windows 10 或 11。
