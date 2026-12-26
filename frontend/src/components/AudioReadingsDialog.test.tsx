@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { AppSettings, AsrPresetInfo, AudioReadingOutput, KaraokeStyle, PipelineTask } from '@/lib/types';
+import { resetRuntimeNotices, runtimeNoticeKey, useRuntimeNotices } from '@/lib/runtimeNotices';
 import { useApp } from '@/store/app';
 import { useSimple } from '@/store/simple';
 import { useLibrary } from '@/store/styles';
@@ -761,5 +762,96 @@ describe('audio-grounded readings UI', () => {
     await userEvent.selectOptions(await screen.findByRole('combobox', { name: '模型下载源' }), 'hf-mirror');
     await waitFor(() => expect(api2.find('PUT', '/api/settings')).toHaveLength(1));
     expect(api2.find('PUT', '/api/settings')[0].body.simple).toEqual({ asr_download_source: 'hf-mirror' });
+  });
+
+  it('keeps polling an audio-readings job after unmount and ingests the background ROCm fallback notice', async () => {
+    seed();
+    resetRuntimeNotices();
+    const resolvers: Array<(value: unknown) => void> = [];
+    const initialNotice = {
+      id: 'rocm-bg-1',
+      kind: 'rocm_cpu_fallback',
+      stage: 'gpu_load',
+      reason: 'rocm_load_failed',
+      message: 'ROCm 加载失败，听音识别已回退到 CPU。',
+      state: 'active',
+      meta: {},
+      created_at: 1798167600000,
+      updated_at: 1798167600000,
+    };
+    const running = {
+      id: 'jaud_bg',
+      kind: 'audio-readings',
+      project_id: 'p4',
+      status: 'running',
+      progress: 0.4,
+      message: 'CPU 回退推理中…',
+      error: null,
+      created: 'z',
+      finished: null,
+      output: null,
+    };
+    const finalNotice = {
+      ...initialNotice,
+      stage: 'gpu_forward',
+      message: 'CPU 回退后已完成听音识别。',
+      state: 'succeeded',
+      updated_at: 1798167605000,
+    };
+    const api = mockApi({
+      'GET /api/asr/presets': () => PRESETS,
+      'POST /api/projects/p4/readings/audio': () => ({
+        ...running,
+        progress: 0.1,
+        message: '听音识别中',
+        notices: [],
+      }),
+      'GET /api/jobs/jaud_bg': () => new Promise((resolve) => { resolvers.push(resolve); }),
+    });
+
+    const view = renderUI(<AudioReadingsDialog projectId="p4" onClose={() => undefined} />);
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: '语音识别模型' }), 'mms-dict');
+    await userEvent.click(screen.getByRole('button', { name: /开始听音识别/ }));
+    await waitFor(() => expect(useApp.getState().jobs.jaud_bg?.status).toBe('running'));
+    expect(api.find('POST', '/api/projects/p4/readings/audio')).toHaveLength(1);
+    expect(useRuntimeNotices.getState().pending.size).toBe(0);
+
+    // Closing the dialog unmounts the only UI subscriber; the global tracker must continue.
+    view.unmount();
+    await waitFor(() => expect(resolvers).toHaveLength(1), { timeout: 2000 });
+    resolvers[0]({ ...running, notices: [initialNotice] });
+
+    const key = runtimeNoticeKey('job', 'jaud_bg', 'rocm-bg-1');
+    await waitFor(() => expect(useRuntimeNotices.getState().pending.has(key)).toBe(true), { timeout: 2000 });
+    expect(useRuntimeNotices.getState().pending.get(key)).toMatchObject({
+      notice: { message: initialNotice.message, state: 'active', stage: 'gpu_load' },
+      ownerStatus: 'running',
+    });
+    expect(useApp.getState().jobs.jaud_bg?.message).toBe(running.message);
+    expect(useRuntimeNotices.getState().pending.size).toBe(1);
+
+    await waitFor(() => expect(resolvers).toHaveLength(2), { timeout: 2000 });
+    expect(api.find('GET', '/api/jobs/jaud_bg')).toHaveLength(2);
+    resolvers[1]({
+      ...running,
+      status: 'succeeded',
+      progress: 1,
+      message: '完成',
+      finished: 'z2',
+      notices: [finalNotice],
+    });
+
+    await waitFor(() => expect(useApp.getState().jobs.jaud_bg?.status).toBe('succeeded'), { timeout: 2000 });
+    expect(useRuntimeNotices.getState().pending.get(key)).toMatchObject({
+      notice: { message: finalNotice.message, state: 'succeeded', stage: 'gpu_forward' },
+      ownerStatus: 'succeeded',
+    });
+    expect(useApp.getState().jobHistory.jaud_bg?.status).toBe('succeeded');
+    expect(useApp.getState().toasts.filter((t) => t.kind === 'ok' && t.title.includes('听音注音'))).toHaveLength(1);
+
+    // Terminal convergence must stop the timer: no third GET or duplicate toast.
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(resolvers).toHaveLength(2);
+    expect(useApp.getState().toasts.filter((t) => t.title.includes('听音注音'))).toHaveLength(1);
   });
 });

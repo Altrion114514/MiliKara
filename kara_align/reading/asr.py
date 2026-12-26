@@ -16,6 +16,9 @@ Important runtime constraints:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import inspect
 import json
 import logging
 import os
@@ -35,7 +38,21 @@ import numpy as np
 
 from ..align.backends.wav2vec2_ctc import DEFAULT_MODEL_ID as MMS_MODEL_ID
 from ..align.backends.wav2vec2_ctc import ML_HINT, _import_ml, resolve_device
-from ..gpu import is_rocm
+from ..align.backends.rocm_recovery import (
+    canonical_cuda_device,
+    enter_rocm_failure,
+    rocm_process_requires_recovery,
+)
+from ..gpu import (
+    GpuConfigurationError,
+    GpuDeviceSelectionFailure,
+    GpuFailureKind,
+    GpuInferenceError,
+    classify_rocm_runtime_failure,
+    is_rocm,
+    normalize_cuda_device,
+    normalize_torch_device_request,
+)
 from ..interfaces import CancelToken, Cancelled
 from ..procs import NEW_GROUP, command, kill_tree
 from ..project import store
@@ -55,6 +72,601 @@ LEGACY_PRESET_ALIASES: dict[str, str] = {
 _ASR_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 _LOCK = threading.Lock()
 _BENIGN_GEN_WARNINGS_FILTERED = False
+_WORKER_LOCAL_SOURCE: Optional[Path] = None
+_WORKER_PHASE_SINK: Optional[Callable[[str], None]] = None
+_ROCM_ASR_SNAPSHOT_PINS: dict[tuple[str, str], Any] = {}
+_ROCM_ASR_PIN_LOCK = threading.Lock()
+_ACTIVE_CALL_SNAPSHOT_PIN: contextvars.ContextVar = contextvars.ContextVar(
+    "milkara_asr_snapshot_pin", default=None,
+)
+_ACTIVE_CALL_VERIFIED_SNAPSHOT: contextvars.ContextVar = contextvars.ContextVar(
+    "milkara_asr_verified_snapshot", default=None,
+)
+_HOST_DECODE_ERROR_ATTR = "_asr_host_decode_error"
+_NON_FALLBACK_EXCEPTION_TYPES = frozenset({
+    "Cancelled", "WorkerAdmissionBlocked", "WorkerJobUnavailable",
+    "WorkerSpawnCleanupError",
+})
+_NON_FALLBACK_REASON_CODES = frozenset({"cleanup_unconfirmed", "windows_job_unavailable"})
+
+
+def _asr_in_cpu_worker() -> bool:
+    return os.environ.get("MILIKARA_ASR_CPU_FALLBACK_WORKER") == "1"
+
+
+def _bind_worker_local_source_for_cpu_fallback(snapshot: Path) -> None:
+    """Only an isolated ASR worker may pin the one local snapshot it loads."""
+    if not _asr_in_cpu_worker():
+        raise RuntimeError("only an isolated ASR CPU worker may pin its local model source")
+    candidate = Path(snapshot).resolve(strict=True)
+    global _WORKER_LOCAL_SOURCE
+    _WORKER_LOCAL_SOURCE = candidate
+
+
+def _set_asr_worker_phase_sink(callback: Optional[Callable[[str], None]]) -> None:
+    if callback is not None and not _asr_in_cpu_worker():
+        raise RuntimeError("ASR worker phase sink is restricted to the CPU worker")
+    global _WORKER_PHASE_SINK
+    _WORKER_PHASE_SINK = callback
+
+
+class AsrGpuError(GpuInferenceError):
+    """A GPU ASR load/run failed; the caller must not silently retry it on CPU."""
+
+    def __init__(self, message: str, *, stage: str, requested_device: Optional[str],
+                 actual_device: Optional[str], cause_type: str) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.requested_device = requested_device
+        self.actual_device = actual_device
+        self.cause_type = cause_type
+
+
+def _validate_asr_device_request(device: Any) -> None:
+    """Reject malformed device requests with pure-text checks only.
+
+    This runs before preparation, guards, torch import, or any runtime device
+    query.  It deliberately validates the original spelling (rather than
+    rewriting it) so the legacy CPU/MPS/non-ROCm paths retain their inputs.
+    """
+    if not isinstance(device, str):
+        raise GpuConfigurationError(f"无效的 ASR 设备配置：需要字符串，收到 {type(device).__name__}")
+    key = normalize_torch_device_request(device)
+    if key in {"auto", "cpu", "mps"}:
+        return
+    normalize_cuda_device(key, allow_bare=True)
+
+
+def _must_preserve_exception(exc: BaseException) -> bool:
+    """Cancellation and managed-worker faults are never GPU fallbacks."""
+    if isinstance(exc, Cancelled) or type(exc).__name__ in _NON_FALLBACK_EXCEPTION_TYPES:
+        return True
+    return getattr(exc, "reason_code", None) in _NON_FALLBACK_REASON_CODES
+
+
+def _call_with_supported_kwargs(
+    fn: Callable[..., Any],
+    required_kwargs: dict[str, Any],
+    optional_kwargs: dict[str, Any],
+    *,
+    required_args: tuple[Any, ...] = (),
+) -> Any:
+    """Call ``fn`` forwarding optional kwargs only when accepted by its signature."""
+    filtered = {k: v for k, v in optional_kwargs.items() if v is not None}
+    if filtered:
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+            if not has_var_kw:
+                filtered = {k: v for k, v in filtered.items() if k in params}
+        except (TypeError, ValueError):
+            filtered = {}
+    return fn(*required_args, **required_kwargs, **filtered)
+
+
+_AMBIENT_EXCEPTIONS: contextvars.ContextVar[tuple[BaseException, ...]] = contextvars.ContextVar(
+    "kara_align_asr_ambient_exceptions",
+    default=(),
+)
+
+
+@contextlib.contextmanager
+def _capture_ambient_exception():
+    """Capture any enclosing unrelated exception so inner/outer ASR classifiers ignore it."""
+    ambient = sys.exc_info()[1]
+    prev = _AMBIENT_EXCEPTIONS.get()
+    if ambient is None or any(item is ambient for item in prev):
+        yield
+        return
+    token = _AMBIENT_EXCEPTIONS.set((*prev, ambient))
+    try:
+        yield
+    finally:
+        _AMBIENT_EXCEPTIONS.reset(token)
+
+
+def _snapshot_verify_deadline(budgets: Any = None) -> float:
+    secs = getattr(budgets, "snapshot_verify_s", 300.0) if budgets is not None else 300.0
+    try:
+        secs_f = float(secs)
+    except (TypeError, ValueError):
+        secs_f = 300.0
+    if not (secs_f > 0):
+        secs_f = 300.0
+    return time.monotonic() + secs_f
+
+
+def _rocm_runtime_is_recoverable(
+    exc: BaseException,
+    *,
+    ambient: Optional[BaseException] = None,
+) -> bool:
+    """Whether an exception raised on an entered ROCm operation is a GPU fault."""
+    if _must_preserve_exception(exc):
+        return False
+    from ..gpu import _detach_ambient_context, _restore_detached_context, _strong_host_gpu_diagnosis
+
+    ambients = list(_AMBIENT_EXCEPTIONS.get())
+    if ambient is not None and not any(item is ambient for item in ambients):
+        ambients.append(ambient)
+    saved_links: list[Any] = []
+    for amb in ambients:
+        saved_links.append(_detach_ambient_context(exc, amb))
+    try:
+        is_host_decode = bool(getattr(exc, _HOST_DECODE_ERROR_ATTR, False))
+        if is_host_decode:
+            # Host tokenizer/text-processing code may raise ordinary errors (even
+            # mentioning "GPU", "processor", or host "out of memory").  Only an
+            # explicit strong GPU diagnosis (excluding weak HIP enums, host OOM,
+            # and implicit ambient context) indicates a deferred accelerator fault.
+            return _strong_host_gpu_diagnosis(exc) is not None
+        decision = classify_rocm_runtime_failure(
+            exc, in_gpu_operation=True,
+        )
+        if not decision.is_rocm_recoverable:
+            return False
+        return True
+    finally:
+        for saved in reversed(saved_links):
+            _restore_detached_context(saved)
+
+
+def _run_asr_host_decode(call: Callable[[], Any]) -> Any:
+    """Run tokenizer/text processing, marking ordinary host-side failures.
+
+    A deferred HIP synchronisation error can first appear while a tensor is
+    materialised for decoding; callers therefore still classify recognized
+    HIP diagnostics before honouring this marker.  Ordinary tokenizer or text
+    errors keep their exact type/message and must not trigger a GPU fallback.
+    """
+    try:
+        return call()
+    except Exception as exc:
+        try:
+            setattr(exc, _HOST_DECODE_ERROR_ATTR, True)
+        except (AttributeError, TypeError):
+            pass
+        raise
+
+
+def _validate_preprocessed_slice(audio_16k: Any) -> np.ndarray:
+    """Validate worker-prepared audio without changing it in any way."""
+    if not isinstance(audio_16k, np.ndarray):
+        raise TypeError("preprocessed ASR 音频必须是 numpy.ndarray")
+    if audio_16k.ndim != 1:
+        raise ValueError("preprocessed ASR 音频必须是一维单声道数组")
+    if audio_16k.dtype != np.float32:
+        raise TypeError("preprocessed ASR 音频必须是 float32")
+    if audio_16k.size <= 0:
+        raise ValueError("preprocessed ASR 音频不能为空")
+    max_len = int(MAX_SLICE_SECONDS * 16000)
+    if audio_16k.size > max_len:
+        raise ValueError(
+            f"preprocessed ASR 音频超过最长切片边界 {max_len} 个采样点"
+        )
+    if not bool(np.isfinite(audio_16k).all()):
+        raise ValueError("preprocessed ASR 音频包含 NaN 或 Inf")
+    if float(np.max(np.abs(audio_16k))) > 1.0:
+        raise ValueError("preprocessed ASR 音频幅度超出 [-1, 1] 边界")
+    return audio_16k
+
+
+def _asr_gpu_error_from(
+    exc: BaseException,
+    message: str,
+    *,
+    stage: str,
+    requested_device: Any,
+    actual_device: Any,
+) -> AsrGpuError:
+    return AsrGpuError(
+        f"{message}（{type(exc).__name__}）",
+        stage=stage,
+        requested_device=None if requested_device is None else str(requested_device),
+        actual_device=None if actual_device is None else str(actual_device),
+        cause_type=type(exc).__name__,
+    )
+
+
+def _rocm_gpu_candidate(requested: object) -> bool:
+    try:
+        key = normalize_torch_device_request(requested)
+    except GpuConfigurationError:
+        return False
+    return key in {"auto", "cuda"} or key.startswith("cuda:")
+
+
+def _is_asr_source_failure(exc: BaseException) -> bool:
+    return (
+        bool(getattr(exc, "source_failure", False))
+        and getattr(exc, "gpu_failure_confirmed", None) is False
+    )
+
+
+def _asr_source_failure(
+    message: str,
+    exc: Optional[BaseException] = None,
+    *,
+    source_unavailable: Optional[bool] = None,
+    snapshot_path: Any = None,
+    fingerprint: Optional[str] = None,
+):
+    """Build a typed snapshot/host preparation error, never a GPU error.
+
+    Missing/unreadable snapshots and on-disk drift are independent of the
+    ROCm runtime.  They must not register the process breaker, evict a model
+    as GPU-failed, notify as a ROCm failure, or bind a CPU fallback to a
+    GPU fault that never happened.
+    """
+    from .asr_cpu_worker import _asr_pin_failure, _snapshot_error_is_unavailable
+
+    unavailable = (
+        _snapshot_error_is_unavailable(exc) if source_unavailable is None
+        else bool(source_unavailable)
+    )
+    typed = _asr_pin_failure(
+        message, exc if exc is not None else FileNotFoundError(message),
+        source_unavailable=unavailable,
+    )
+    if snapshot_path:
+        typed.model_snapshot = str(snapshot_path)
+    if fingerprint:
+        typed.model_snapshot_fingerprint = str(fingerprint)
+    return typed
+
+
+def _guard_rocm_polluted_parent(
+    device: object, *, stage: str, requires_recovery: Optional[bool] = None,
+) -> None:
+    """Refuse new GPU work when this ROCm process's context is already failed.
+
+    The process breaker is set only after a real ROCm failure.  Explicit
+    CPU/MPS requests stay allowed, and non-ROCm processes never see the
+    breaker.  This is an ASR-local safety gate, not worker isolation or the
+    product-level GPU-failure notification path.
+    """
+    if requires_recovery is None:
+        requires_recovery = rocm_process_requires_recovery()
+    if not requires_recovery:
+        return
+    if not _rocm_gpu_candidate(device):
+        return
+    requested = str(device)
+    raise AsrGpuError(
+        f"ROCm 进程保护已触发；ASR 不会在已故障的父进程中对 {requested!r} 执行 GPU 操作",
+        stage=stage, requested_device=requested, actual_device=None,
+        cause_type="RocmProcessRequiresRecovery",
+    )
+
+
+def _record_rocm_process_failure(device: str, exc: BaseException) -> None:
+    """Mark the PID unusable for further GPU work after an ASR ROCm failure."""
+    try:
+        enter_rocm_failure(device, exc)
+    except GpuInferenceError:
+        _log.exception("无法登记 ASR ROCm 故障进程状态（设备 %s）", device)
+
+
+def _pin_error_snapshot(exc: BaseException, snapshot: Any, *, pin: Any = None,
+                        fingerprint: Optional[str] = None) -> None:
+    """Carry the exact GPU-loaded snapshot across the fallback boundary."""
+    if not isinstance(exc, AsrGpuError):
+        return
+    if snapshot and not getattr(exc, "model_snapshot", None):
+        exc.model_snapshot = str(pin.path if pin is not None else snapshot)
+    if not getattr(exc, "model_snapshot_fingerprint", None):
+        value = pin.fingerprint if pin is not None else fingerprint
+        if value:
+            exc.model_snapshot_fingerprint = str(value)
+
+
+def _reset_asr_snapshot_pins_for_tests() -> None:
+    with _ROCM_ASR_PIN_LOCK:
+        _ROCM_ASR_SNAPSHOT_PINS.clear()
+
+
+def _reset_cache() -> None:
+    """Restore the parent ASR cache to a fresh-process state for tests."""
+    with _LOCK:
+        _ASR_CACHE.clear()
+    _reset_asr_snapshot_pins_for_tests()
+
+
+def _remember_asr_snapshot_pin(preset: AsrPreset, pin: Any) -> None:
+    key = (preset.engine, preset.model_id)
+    with _ROCM_ASR_PIN_LOCK:
+        existing = _ROCM_ASR_SNAPSHOT_PINS.get(key)
+        if existing is None:
+            _ROCM_ASR_SNAPSHOT_PINS[key] = pin
+        elif existing.fingerprint != pin.fingerprint or existing.path != pin.path:
+            raise RuntimeError("ASR 进程已固定另一份模型快照，拒绝切换 expected snapshot")
+
+
+def _has_remembered_asr_snapshot_pin(preset: AsrPreset) -> bool:
+    with _ROCM_ASR_PIN_LOCK:
+        return (preset.engine, preset.model_id) in _ROCM_ASR_SNAPSHOT_PINS
+
+
+def _adopt_verified_session_pin(
+    preset: AsrPreset,
+    pin: Any,
+    *,
+    cancel: Optional[CancelToken] = None,
+    deadline: Optional[float] = None,
+) -> Any:
+    """Remember a just-built/verified session pin without hashing it again."""
+    try:
+        _remember_asr_snapshot_pin(preset, pin)
+        return pin
+    except RuntimeError as race:
+        return _verified_racing_asr_snapshot_pin(preset, pin, race, cancel=cancel, deadline=deadline)
+
+
+def _existing_asr_snapshot_pin(
+    preset: AsrPreset,
+    *,
+    cancel: Optional[CancelToken] = None,
+    deadline: Optional[float] = None,
+) -> Any:
+    from .asr_cpu_worker import _asr_pin_failure, _snapshot_error_is_unavailable, verify_snapshot_pin
+
+    with _ROCM_ASR_PIN_LOCK:
+        pin = _ROCM_ASR_SNAPSHOT_PINS.get((preset.engine, preset.model_id))
+    if pin is None:
+        return None
+    try:
+        return _call_with_supported_kwargs(
+            verify_snapshot_pin,
+            {"pin": pin},
+            {"cancel": cancel, "deadline": deadline},
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR 固定模型快照校验失败", exc,
+            source_unavailable=_snapshot_error_is_unavailable(exc),
+        ) from exc
+
+
+def _verified_racing_asr_snapshot_pin(
+    preset: AsrPreset,
+    candidate: Any,
+    conflict: BaseException,
+    *,
+    snapshot_path: Optional[str] = None,
+    expected_fingerprint: Optional[str] = None,
+    cancel: Optional[CancelToken] = None,
+    deadline: Optional[float] = None,
+) -> Any:
+    """Verify the pin that won a concurrent first-use race against this request.
+
+    The winner being present is not sufficient: another caller may have chosen
+    a different snapshot between our initial lookup and remember attempt.  The
+    winner must still verify and match the candidate we just built as well as
+    every explicit expected path/fingerprint supplied by the caller.
+    """
+    from .asr_cpu_worker import (
+        AsrCpuFallbackError,
+        _asr_pin_failure,
+        verify_snapshot_pin,
+    )
+
+    try:
+        winner = _existing_asr_snapshot_pin(preset, cancel=cancel, deadline=deadline)
+    except AsrCpuFallbackError as exc:
+        # The prepared race winner is validated as snapshot preparation, not
+        # as an unavailable new source selected during setup.
+        underlying = getattr(exc, "__cause__", None) or exc
+        raise _asr_pin_failure(
+            "ASR 无法校验并发固定的期望模型快照", underlying,
+        ) from underlying
+    if winner is None:
+        raise _asr_pin_failure(
+            "ASR 无法确认并发固定的唯一期望模型快照", conflict,
+        ) from conflict
+    try:
+        winner = _call_with_supported_kwargs(
+            verify_snapshot_pin,
+            {"pin": winner},
+            {"cancel": cancel, "deadline": deadline},
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR 无法校验并发固定的期望模型快照", exc,
+        ) from exc
+    if winner.path != candidate.path or winner.fingerprint != candidate.fingerprint:
+        raise _asr_pin_failure(
+            "ASR 并发固定了另一份模型快照，拒绝切换本次期望的 snapshot",
+            conflict,
+        ) from conflict
+    if snapshot_path is not None:
+        try:
+            requested_path = str(Path(snapshot_path).resolve(strict=True))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise _asr_pin_failure(
+                "ASR 并发回退无法解析本次请求的失败样本快照路径", exc,
+            ) from exc
+        if winner.path != requested_path or candidate.path != requested_path:
+            raise _asr_pin_failure(
+                "ASR 并发回退固定的快照与请求的 expected snapshot 不一致",
+                conflict,
+            ) from conflict
+    if expected_fingerprint is not None and (
+        winner.fingerprint != expected_fingerprint
+        or candidate.fingerprint != expected_fingerprint
+    ):
+        raise _asr_pin_failure(
+            "ASR 并发回退固定的快照与请求的 expected fingerprint 不一致",
+            conflict,
+        ) from conflict
+    return winner
+
+
+def _ensure_asr_snapshot_pin(
+    preset: AsrPreset,
+    *,
+    cancel: Optional[CancelToken] = None,
+    deadline: Optional[float] = None,
+) -> Any:
+    """Choose one complete snapshot on first use and verify it on every later use.
+
+    This happens before the parent's GPU guard/device probe/load so a failure
+    can never re-resolve a newer on-disk snapshot for its CPU fallback.
+    """
+    from .asr_cpu_worker import _asr_pin_failure, _snapshot_error_is_unavailable, build_snapshot_pin
+
+    effective_deadline = _snapshot_verify_deadline() if deadline is None else deadline
+    existing = _existing_asr_snapshot_pin(preset, cancel=cancel, deadline=effective_deadline)
+    if existing is not None:
+        return existing
+    try:
+        raw = find_local_snapshot(preset.model_id)
+    except Cancelled:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR 无法定位可固定的本地完整模型快照", exc,
+            source_unavailable=_snapshot_error_is_unavailable(exc),
+        ) from exc
+    if raw is None:
+        return None
+    try:
+        pin = _call_with_supported_kwargs(
+            build_snapshot_pin,
+            {},
+            {"cancel": cancel, "deadline": effective_deadline},
+            required_args=(raw,),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR 无法固定完整模型快照", exc,
+            source_unavailable=_snapshot_error_is_unavailable(exc),
+        ) from exc
+    try:
+        _remember_asr_snapshot_pin(preset, pin)
+    except RuntimeError as exc:
+        # A concurrent first use won the race.  Only an identical, verified
+        # pin is acceptable; a different snapshot stays a hard rejection.
+        return _verified_racing_asr_snapshot_pin(
+            preset, pin, exc, cancel=cancel, deadline=effective_deadline,
+        )
+    return pin
+
+
+def _fallback_snapshot_pin(
+    preset: AsrPreset,
+    *,
+    snapshot_path: Optional[str] = None,
+    expected_fingerprint: Optional[str] = None,
+    session: Any = None,
+    cancel: Optional[CancelToken] = None,
+    deadline: Optional[float] = None,
+) -> Any:
+    """Resolve once, then require the same path + full manifest fingerprint."""
+    from .asr_cpu_worker import (
+        AsrSnapshotPin,
+        _asr_pin_failure,
+        _snapshot_error_is_unavailable,
+        build_snapshot_pin,
+        verify_snapshot_pin,
+    )
+
+    effective_deadline = _snapshot_verify_deadline() if deadline is None else deadline
+    if session is not None:
+        return _call_with_supported_kwargs(
+            session.pin_snapshot_for_fallback,
+            {"snapshot_path": snapshot_path, "expected_fingerprint": expected_fingerprint},
+            {"cancel": cancel, "deadline": effective_deadline},
+        )
+    existing = _existing_asr_snapshot_pin(preset, cancel=cancel, deadline=effective_deadline)
+    if existing is not None:
+        if snapshot_path is not None:
+            try:
+                actual_path = str(Path(snapshot_path).resolve(strict=True))
+            except OSError as exc:
+                raise _asr_pin_failure(
+                    "ASR 失败样本快照路径不可用", exc, source_unavailable=True,
+                ) from exc
+            if actual_path != existing.path:
+                raise _asr_pin_failure(
+                    "ASR 失败样本快照与进程已固定 expected snapshot 不一致",
+                )
+        if expected_fingerprint is not None and expected_fingerprint != existing.fingerprint:
+            raise _asr_pin_failure(
+                "ASR 失败样本指纹与进程已固定 expected fingerprint 不一致",
+            )
+        return existing
+    try:
+        raw = snapshot_path if snapshot_path is not None else find_local_snapshot(preset.model_id)
+    except Cancelled:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR CPU 回退无法定位固定模型快照", exc,
+            source_unavailable=_snapshot_error_is_unavailable(exc),
+        ) from exc
+    if raw is None:
+        raise _asr_pin_failure(
+            "ASR 模型没有可供 CPU 回退使用的本地完整快照",
+            source_unavailable=True,
+        )
+    try:
+        pin = _call_with_supported_kwargs(
+            build_snapshot_pin,
+            {"expected_fingerprint": expected_fingerprint},
+            {"cancel": cancel, "deadline": effective_deadline},
+            required_args=(raw,),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        if type(exc).__name__ == "Cancelled":
+            raise
+        raise _asr_pin_failure(
+            "ASR CPU 回退无法固定完整模型快照", exc,
+            source_unavailable=_snapshot_error_is_unavailable(exc),
+        ) from exc
+    try:
+        _remember_asr_snapshot_pin(preset, pin)
+    except RuntimeError as exc:
+        return _verified_racing_asr_snapshot_pin(
+            preset, pin, exc,
+            snapshot_path=snapshot_path,
+            expected_fingerprint=expected_fingerprint,
+            cancel=cancel,
+            deadline=effective_deadline,
+        )
+    return pin
 
 
 class _WhisperGenWarningFilter(logging.Filter):
@@ -172,6 +784,16 @@ def _repo_folder_name(model_id: str) -> str:
     return "models--" + model_id.replace("/", "--")
 
 
+def _cache_targets_bundled(cache_dir: Path, model_id: str) -> bool:
+    name = _repo_folder_name(model_id)
+    if store.is_bundled_models_path(cache_dir) or store.is_bundled_models_path(cache_dir / name):
+        return True
+    try:
+        return store.is_bundled_models_path((cache_dir / name).resolve(strict=False))
+    except OSError:
+        return True
+
+
 def asr_cache_dir(model_id: str) -> Optional[Path]:
     """Return ``<models>/asr`` for HF repo IDs, copying an existing HF hub cache if present.
 
@@ -186,22 +808,32 @@ def asr_cache_dir(model_id: str) -> Optional[Path]:
             return None
     d = store.models_dir("asr")
     name = _repo_folder_name(model_id)
-    if (d / name).exists():
+    if (d / name).exists() and not _cache_targets_bundled(d, model_id):
         return d
     bundled = store.bundled_models_dir("asr")
-    if bundled is not None and (bundled / name).is_dir():
-        return bundled
+    if bundled is not None:
+        snaps = bundled / name / "snapshots"
+        try:
+            if snaps.is_dir() and any(s.is_dir() for s in snaps.iterdir()):
+                return bundled
+        except OSError:
+            pass
     if not (d / name).exists():
         hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
         src = Path(os.environ.get("HF_HUB_CACHE", hf_home / "hub")) / name
         if src.is_dir():
             tmp = d / (name + ".part")
+            tmp_guarded = False
             try:
+                store.assert_not_bundled_write_target(tmp, what="ASR 模型缓存临时目录")
+                store.assert_not_bundled_write_target(d / name, what="ASR 模型缓存目录")
+                tmp_guarded = True
                 _rmtree_force(tmp)
                 shutil.copytree(src, tmp, symlinks=os.name != "nt")
                 os.replace(tmp, d / name)
-            except OSError:
-                _rmtree_force(tmp)
+            except (OSError, RuntimeError):
+                if tmp_guarded:
+                    _rmtree_force(tmp)
     return d
 
 
@@ -498,6 +1130,18 @@ def _evict_asr_cache(model_id: str) -> None:
     with _LOCK:
         for k in [k for k in _ASR_CACHE if k[1] == model_id]:
             _ASR_CACHE.pop(k, None)
+    # A newly imported model replaces the source a GPU fallback session was
+    # pinned to.  Do not let that stale process-wide pin reject the next ROCm
+    # attempt (or silently keep using a replaced snapshot).
+    with _ROCM_ASR_PIN_LOCK:
+        for k in [k for k in _ROCM_ASR_SNAPSHOT_PINS if k[1] == model_id]:
+            _ROCM_ASR_SNAPSHOT_PINS.pop(k, None)
+
+
+def _evict_failed_rocm_entry(engine: str, model_id: str, device: str) -> None:
+    """A failed ROCm model object must not remain reachable through the cache."""
+    with _LOCK:
+        _ASR_CACHE.pop((engine, model_id, device), None)
 
 
 def find_local_snapshot_with_source(model_id: str) -> tuple[Optional[Path], Optional[str]]:
@@ -1165,6 +1809,8 @@ def download_preset(
             raise ValueError("选择自定义镜像时请填写镜像地址")
 
     cache_dir = store.models_dir("asr")
+    store.assert_not_bundled_write_target(cache_dir, what="ASR 模型下载目录")
+    store.assert_not_bundled_write_target(cache_dir / _repo_folder_name(preset.model_id), what="ASR 模型仓库目录")
     env = dict(os.environ)
     env.pop("HF_HUB_OFFLINE", None)
     env.pop("TRANSFORMERS_OFFLINE", None)
@@ -1257,6 +1903,7 @@ def download_preset(
             raise RuntimeError(detail)
         raise RuntimeError(_download_failure_message(preset.model_id, detail))
     snap = find_local_snapshot(preset.model_id)
+    _evict_asr_cache(preset.model_id)
     prog(1.0, "下载完成")
     return {"preset": preset.name, "downloaded": snap is not None, "local_path": str(snap) if snap else None}
 
@@ -1276,18 +1923,35 @@ def _qwen_dtype(torch_mod: Any, device: str):
 
 
 def _move_model_with_fallback(model: Any, torch_mod: Any, dev: str, dtype: Any) -> tuple[str, Any]:
-    try:
-        model.eval().to(device=dev, dtype=dtype)
-        return dev, dtype
-    except (RuntimeError, NotImplementedError):
-        if dev == "mps" and dtype == getattr(torch_mod, "bfloat16", None):
-            try:
-                model.eval().to(device="mps", dtype=torch_mod.float16)
-                return "mps", torch_mod.float16
-            except (RuntimeError, NotImplementedError):
-                pass
-        model.eval().to(device="cpu", dtype=torch_mod.float32)
-        return "cpu", torch_mod.float32
+    with _capture_ambient_exception():
+        _guard_rocm_polluted_parent(dev, stage="model_load")
+        try:
+            model.eval().to(device=dev, dtype=dtype)
+            return dev, dtype
+        except (RuntimeError, NotImplementedError) as exc:
+            if _must_preserve_exception(exc):
+                raise
+            # Apple MPS keeps its historical same-process retry/CPU fallback.
+            if dev == "mps" and dtype == getattr(torch_mod, "bfloat16", None):
+                try:
+                    model.eval().to(device="mps", dtype=torch_mod.float16)
+                    return "mps", torch_mod.float16
+                except (RuntimeError, NotImplementedError):
+                    pass
+            # A failed ROCm CUDA placement must not touch the failed context
+            # again in this process (especially not by moving the same model to CPU).
+            if str(dev).startswith("cuda") and is_rocm(torch_mod):
+                if _rocm_runtime_is_recoverable(exc):
+                    raise _asr_gpu_error_from(
+                        exc,
+                        f"ASR 模型无法放置到 {dev}；ROCm 不在已失败的父进程中回退 CPU",
+                        stage="model_load", requested_device=str(dev), actual_device=str(dev),
+                    ) from exc
+                raise
+            # Legacy non-ROCm policy (NVIDIA CUDA, MPS and other placements):
+            # move the original model to CPU in this process.
+            model.eval().to(device="cpu", dtype=torch_mod.float32)
+            return "cpu", torch_mod.float32
 
 
 def _load_cached_model(
@@ -1297,40 +1961,210 @@ def _load_cached_model(
     builder: Callable[[Any, Any, str, dict[str, Any], str], tuple[Any, Any, str, Any]],
     *,
     cancel: Optional[CancelToken] = None,
+    snapshot_pin: Any = None,
 ) -> dict[str, Any]:
+    _validate_asr_device_request(device)
+    request_key = normalize_torch_device_request(device)
     if cancel is not None:
         cancel.check()
+    _guard_rocm_polluted_parent(request_key, stage="model_load")
     torch_mod, transformers = _import_ml()
+    active_call_pin = _ACTIVE_CALL_SNAPSHOT_PIN.get()
+    active_verified = _ACTIVE_CALL_VERIFIED_SNAPSHOT.get()
+    if snapshot_pin is None:
+        snapshot_pin = active_call_pin
+    pin = snapshot_pin
+    verified_in_call = bool(
+        pin is not None
+        and active_call_pin is not None
+        and pin is active_call_pin
+        and active_verified == (str(pin.path), str(pin.fingerprint))
+    )
+    if pin is not None and not verified_in_call:
+        from .asr_cpu_worker import verify_snapshot_pin
+        try:
+            pin = _call_with_supported_kwargs(
+                verify_snapshot_pin,
+                {"pin": pin},
+                {"cancel": cancel, "deadline": _snapshot_verify_deadline()},
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            if type(exc).__name__ == "Cancelled":
+                raise
+            raise _asr_source_failure(
+                "ASR 固定模型快照已变化，拒绝加载",
+                exc, snapshot_path=pin.path, fingerprint=pin.fingerprint,
+            ) from exc
     if engine == "whisper":
         _install_whisper_warning_filter()
-    dev = resolve_device(device)
+    dev = resolve_device(request_key)
+    rocm_gpu = False
+    if str(dev).startswith("cuda"):
+        rocm_gpu = bool(is_rocm(torch_mod))
+        if rocm_gpu:
+            from ..align.backends.rocm_recovery import rocm_execution_guard
+
+            try:
+                with rocm_execution_guard():
+                    dev = canonical_cuda_device(dev, torch=torch_mod)
+            except GpuInferenceError as exc:
+                gpu_error = AsrGpuError(
+                    f"ROCm ASR 模型加载无法规范化 CUDA 设备 {dev!r}（{type(exc).__name__}）",
+                    stage="model_load", requested_device=str(request_key), actual_device=str(dev),
+                    cause_type=type(exc).__name__,
+                )
+                if pin is not None:
+                    _pin_error_snapshot(gpu_error, pin.path, pin=pin)
+                _register_rocm_asr_breaker(torch_mod, gpu_error, request_key, dev)
+                raise gpu_error from exc
     key = (engine, model_id, dev)
+    # Lock hierarchy: NEVER hold asr._LOCK while acquiring _ROCM_EXEC_LOCK,
+    # hashing model snapshots, or executing model builder code.
     with _LOCK:
         if cancel is not None:
             cancel.check()
         if key in _ASR_CACHE:
-            return _ASR_CACHE[key]
+            cached = _ASR_CACHE[key]
+            same_source = (
+                pin is None
+                or (
+                    cached.get("_source_snapshot_fingerprint") == pin.fingerprint
+                    and str(cached.get("_source_snapshot")) == str(pin.path)
+                )
+            )
+            if same_source:
+                # A model object is cached for reuse.  Inference still runs for
+                # every slice; ``_asr_cache_hit`` is deliberately returned on a
+                # shallow copy so one invocation cannot alter the cached entry.
+                return {**cached, "_asr_cache_hit": True,
+                        "_asr_requested_device": device, "_asr_resolved_device": dev}
+            # A same-shaped cache key is not enough: an object loaded from a
+            # different content pin must never satisfy this invocation.
+            _ASR_CACHE.pop(key, None)
 
-        asr_cache_dir(model_id)
-        snap = find_local_snapshot(model_id)
+    need_pin = bool(rocm_gpu or _asr_in_cpu_worker())
+    if pin is not None:
+        snap = Path(pin.path)
+    else:
+        if _WORKER_LOCAL_SOURCE is not None:
+            if not _asr_in_cpu_worker():
+                raise RuntimeError("worker-local ASR snapshot cannot be used in the parent process")
+            snap = _WORKER_LOCAL_SOURCE
+        else:
+            snap = find_local_snapshot(model_id)
         if snap is None:
             preset = next((p for p in ASR_PRESETS if p.model_id == model_id), None)
             if preset is not None:
                 raise AsrModelNotDownloadedError(preset)
             raise RuntimeError(f"本地未找到模型 {model_id}")
+        if need_pin:
+            from .asr_cpu_worker import build_snapshot_pin
 
-        if cancel is not None:
-            cancel.check()
-        source = str(snap)
-        kwargs: dict[str, Any] = {"local_files_only": True}
-        model, processor, actual_dev, actual_dtype = builder(torch_mod, transformers, source, kwargs, dev)
-        entry = {"model": model, "processor": processor, "device": actual_dev, "dtype": actual_dtype}
+            try:
+                pin = _call_with_supported_kwargs(
+                    build_snapshot_pin,
+                    {},
+                    {"cancel": cancel, "deadline": _snapshot_verify_deadline()},
+                    required_args=(snap,),
+                )
+            except FileNotFoundError:
+                if rocm_gpu:
+                    raise _asr_source_failure(
+                        "ASR 模型快照在固定期间消失或不可读",
+                        FileNotFoundError(str(snap)),
+                        source_unavailable=True, snapshot_path=snap,
+                    ) from None
+                pin = None
+            except (OSError, ValueError, RuntimeError) as exc:
+                if type(exc).__name__ == "Cancelled":
+                    raise
+                if rocm_gpu:
+                    raise _asr_source_failure(
+                        "ASR 模型快照无法固定",
+                        exc, snapshot_path=snap,
+                    )
+                pin = None
+
+    if cancel is not None:
+        cancel.check()
+    source = str(snap)
+    kwargs: dict[str, Any] = {"local_files_only": True}
+    with _capture_ambient_exception():
+        try:
+            if rocm_gpu:
+                model, processor, actual_dev, actual_dtype = _run_with_rocm_execution_guard(
+                    torch_mod, (request_key, dev),
+                    lambda: builder(torch_mod, transformers, source, kwargs, dev),
+                    stage="model_load",
+                )
+            else:
+                model, processor, actual_dev, actual_dtype = builder(
+                    torch_mod, transformers, source, kwargs, dev,
+                )
+        except AsrGpuError as exc:
+            _pin_error_snapshot(exc, snap, pin=pin)
+            raise
+        except (RuntimeError, NotImplementedError) as exc:
+            if _must_preserve_exception(exc):
+                raise
+            if rocm_gpu and _rocm_runtime_is_recoverable(exc):
+                gpu_error = _asr_gpu_error_from(
+                    exc,
+                    f"ASR 模型在 {dev} 上加载失败；ROCm 不在已失败的父进程中回退 CPU",
+                    stage="model_load", requested_device=str(request_key), actual_device=str(dev),
+                )
+                _pin_error_snapshot(gpu_error, snap, pin=pin)
+                _register_rocm_asr_breaker(torch_mod, gpu_error, request_key, dev)
+                raise gpu_error from exc
+            raise
+    loaded_pin = pin
+    if need_pin and pin is not None:
+        # Verification before loading made the cache-hit decision.  Check
+        # the real manifest again only at the actual model-load boundary,
+        # so bytes changed while loading can never be recorded as loaded.
+        from .asr_cpu_worker import verify_snapshot_pin
+        try:
+            loaded_pin = _call_with_supported_kwargs(
+                verify_snapshot_pin,
+                {"pin": pin},
+                {"cancel": cancel, "deadline": _snapshot_verify_deadline()},
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            if type(exc).__name__ == "Cancelled":
+                raise
+            raise _asr_source_failure(
+                "ASR 模型加载后快照校验失败",
+                exc, snapshot_path=pin.path, fingerprint=pin.fingerprint,
+            ) from exc
+        if (str(loaded_pin.path) != str(pin.path)
+                or str(loaded_pin.fingerprint) != str(pin.fingerprint)):
+            drift = ValueError("loaded snapshot pin changed")
+            raise _asr_source_failure(
+                "ASR 模型加载后快照路径或指纹发生变化，拒绝缓存",
+                drift, snapshot_path=pin.path, fingerprint=pin.fingerprint,
+            ) from drift
+    entry = {
+        "model": model, "processor": processor, "device": actual_dev, "dtype": actual_dtype,
+        "_source_snapshot": str(loaded_pin.path if loaded_pin is not None else snap),
+        "_source_snapshot_fingerprint": (
+            loaded_pin.fingerprint if loaded_pin is not None else None
+        ),
+        "_source_snapshot_verified_after_load": bool(need_pin and loaded_pin is not None),
+    }
+    with _LOCK:
+        # Always index by the actual placement.  Non-ROCm legacy fallbacks
+        # (MPS/CUDA) keep populating the requested key as before; a ROCm
+        # failure never reaches this point with a CPU entry.
         _ASR_CACHE[(engine, model_id, actual_dev)] = entry
-        _ASR_CACHE[key] = entry
-        return entry
+        if not (rocm_gpu and str(actual_dev) != dev):
+            _ASR_CACHE[key] = entry
+    return {**entry, "_asr_cache_hit": False,
+            "_asr_requested_device": request_key, "_asr_resolved_device": dev,
+            "_asr_fallback_from": dev if actual_dev != dev else None}
 
 
-def load_whisper_asr(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None) -> dict[str, Any]:
+def load_whisper_asr(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None,
+                     snapshot_pin: Any = None) -> dict[str, Any]:
     """Load a locally cached Whisper ASR model with ``local_files_only=True``.
 
     Never uses ``low_cpu_mem_usage=True`` or ``device_map`` so environments
@@ -1339,20 +2173,50 @@ def load_whisper_asr(model_id: str, device: str = "auto", *, cancel: Optional[Ca
 
     def _build(torch_mod, transformers, source, kwargs, dev):
         dtype = _whisper_dtype(torch_mod, dev)
+        rocm_gpu = str(dev).startswith("cuda") and is_rocm(torch_mod)
+        first_error: Optional[BaseException] = None
         try:
             model = transformers.WhisperForConditionalGeneration.from_pretrained(source, **kwargs)
-        except Exception:
-            model = transformers.AutoModelForSpeechSeq2Seq.from_pretrained(source, **kwargs)
+        except Exception as exc:
+            if _must_preserve_exception(exc):
+                raise
+            if rocm_gpu and _rocm_runtime_is_recoverable(exc):
+                # A HIP failure while loading the preferred architecture is a
+                # confirmed GPU load failure.  Do not issue a second load via
+                # AutoModel, move a partially loaded model, or reach generate.
+                raise _asr_gpu_error_from(
+                    exc,
+                    f"Whisper 模型无法在 {dev} 上加载；ROCm 不尝试第二种架构或 CPU 回退",
+                    stage="model_load", requested_device=str(dev), actual_device=str(dev),
+                ) from exc
+            first_error = exc
+        if first_error is not None:
+            # Leave the first ``except`` block before attempting the compatible
+            # architecture.  Otherwise Python implicitly chains a failure of
+            # the second loader under the first ordinary error's context.
+            try:
+                model = transformers.AutoModelForSpeechSeq2Seq.from_pretrained(source, **kwargs)
+            except Exception as exc:
+                if _must_preserve_exception(exc):
+                    raise
+                if rocm_gpu and _rocm_runtime_is_recoverable(exc):
+                    raise _asr_gpu_error_from(
+                        exc,
+                        f"Whisper 兼容架构无法在 {dev} 上加载；ROCm 不尝试 CPU 回退",
+                        stage="model_load", requested_device=str(dev), actual_device=str(dev),
+                    ) from exc
+                raise
         processor = transformers.AutoProcessor.from_pretrained(source, **kwargs)
         actual_dev, actual_dtype = _move_model_with_fallback(model, torch_mod, dev, dtype)
         if getattr(model, "generation_config", None) is not None:
             model.generation_config.forced_decoder_ids = None
         return model, processor, actual_dev, actual_dtype
 
-    return _load_cached_model("whisper", model_id, device, _build, cancel=cancel)
+    return _load_cached_model("whisper", model_id, device, _build, cancel=cancel, snapshot_pin=snapshot_pin)
 
 
-def load_qwen2_5_omni(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None) -> dict[str, Any]:
+def load_qwen2_5_omni(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None,
+                      snapshot_pin: Any = None) -> dict[str, Any]:
     """Load ``Qwen2.5-Omni`` Thinker-only offline without ``accelerate``."""
 
     def _build(torch_mod, transformers, source, kwargs, dev):
@@ -1362,10 +2226,11 @@ def load_qwen2_5_omni(model_id: str, device: str = "auto", *, cancel: Optional[C
         actual_dev, actual_dtype = _move_model_with_fallback(model, torch_mod, dev, dtype)
         return model, processor, actual_dev, actual_dtype
 
-    return _load_cached_model("qwen2_5_omni", model_id, device, _build, cancel=cancel)
+    return _load_cached_model("qwen2_5_omni", model_id, device, _build, cancel=cancel, snapshot_pin=snapshot_pin)
 
 
-def load_qwen3_asr(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None) -> dict[str, Any]:
+def load_qwen3_asr(model_id: str, device: str = "auto", *, cancel: Optional[CancelToken] = None,
+                   snapshot_pin: Any = None) -> dict[str, Any]:
     """Load ``Qwen3-ASR`` via the vendored Apache-2.0 backend without ``accelerate``."""
 
     def _build(torch_mod, transformers, source, kwargs, dev):
@@ -1381,7 +2246,7 @@ def load_qwen3_asr(model_id: str, device: str = "auto", *, cancel: Optional[Canc
         actual_dev, actual_dtype = _move_model_with_fallback(model, torch_mod, dev, dtype)
         return model, processor, actual_dev, actual_dtype
 
-    return _load_cached_model("qwen3_asr", model_id, device, _build, cancel=cancel)
+    return _load_cached_model("qwen3_asr", model_id, device, _build, cancel=cancel, snapshot_pin=snapshot_pin)
 
 
 def _collapse_elongations(hiragana: str) -> str:
@@ -1484,6 +2349,183 @@ def _move_inputs(batch: Any, torch_mod: Any, dev: str, dtype: Any) -> dict[str, 
     return moved
 
 
+def _normalize_mps_placement_label(value: Any) -> str:
+    """Torch reports a bare MPS request as ``mps`` but placed tensors as
+    ``mps:0``.  They denote the same (and only supported) MPS ordinal; leave
+    every other label — including ``mps:1`` and all CUDA spellings — alone so
+    CUDA canonicalisation and rejection of invalid MPS ordinals stay strict.
+    """
+    label = str(value)
+    return "mps" if label in {"mps", "mps:0"} else label
+
+
+def _verify_model_placement(entry: dict[str, Any], torch_mod: Any) -> tuple[bool, dict[str, Any]]:
+    """Check actual module parameters without trusting a requested device label."""
+    expected = str(entry.get("device"))
+    module_type = getattr(getattr(torch_mod, "nn", None), "Module", None)
+    model = entry.get("model")
+    if module_type is None or not isinstance(model, module_type):
+        return False, {
+            "supported": False, "reason": "model_not_torch_module",
+            "expected_device": expected, "parameter_devices": [], "parameter_count": 0,
+        }
+    try:
+        normalized = expected
+        if (expected == "cuda" or expected.startswith("cuda:")) and is_rocm(torch_mod):
+            try:
+                normalized = canonical_cuda_device(expected, torch=torch_mod)
+            except (GpuInferenceError, AttributeError, TypeError, RuntimeError):
+                try:
+                    normalized = str(torch_mod.device(expected))
+                except (AttributeError, TypeError, RuntimeError):
+                    normalized = expected
+        else:
+            try:
+                normalized = str(torch_mod.device(expected))
+            except (AttributeError, TypeError, RuntimeError):
+                normalized = expected
+        normalized = _normalize_mps_placement_label(normalized)
+        devices: set[str] = set()
+        placement_devices: set[str] = set()
+        count = 0
+        for parameter in model.parameters():
+            devices.add(str(parameter.device))
+            placement_devices.add(_normalize_mps_placement_label(parameter.device))
+            count += 1
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        return False, {
+            "supported": False, "reason": f"parameters_unavailable:{type(exc).__name__}",
+            "expected_device": expected, "parameter_devices": [], "parameter_count": 0,
+        }
+    if count == 0:
+        return False, {
+            "supported": False, "reason": "model_has_no_parameters",
+            "expected_device": normalized, "parameter_devices": [], "parameter_count": 0,
+        }
+    if normalized == "cuda":
+        # Legacy non-ROCm bare CUDA requests must not be resolved through
+        # current_device() merely for evidence.  Any concrete CUDA ordinal is
+        # acceptable evidence for this unqualified request.
+        verified = bool(placement_devices) and all(
+            label == "cuda" or label.startswith("cuda:")
+            for label in placement_devices
+        )
+    else:
+        verified = placement_devices == {normalized}
+    return verified, {
+        "supported": True,
+        "expected_device": normalized,
+        "parameter_devices": sorted(devices),
+        "parameter_count": count,
+    }
+
+
+def _register_rocm_asr_breaker(
+    torch_mod: Any, exc: AsrGpuError, *candidates: Any,
+) -> None:
+    """Register a failed HIP context while the shared execution lock is held.
+
+    Registration must work after the failure without touching torch: even
+    ``current_device()`` may enter the poisoned HIP runtime.  Explicit
+    ``cuda:N`` labels are preserved and bare ``cuda`` maps to logical index 0
+    as a pure-text normalization, never as a fresh runtime query.
+    """
+    for candidate in (
+        getattr(exc, "actual_device", None),
+        getattr(exc, "requested_device", None),
+        *candidates,
+    ):
+        if not isinstance(candidate, str) or not candidate.startswith("cuda"):
+            continue
+        try:
+            device = normalize_cuda_device(candidate, allow_bare=True)
+        except GpuConfigurationError:
+            continue
+        _record_rocm_process_failure(device, exc.__cause__ or exc)
+        return
+
+
+def _run_with_rocm_execution_guard(
+    torch_mod: Any,
+    candidates: tuple[Any, ...],
+    call: Callable[[], Any],
+    *,
+    stage: str = "gpu_forward",
+    check_breaker: bool = True,
+) -> Any:
+    """Run one parent ROCm operation and publish its breaker atomically.
+
+    The guard is re-entrant, so engine-level entry points may nest it.  CPU
+    workers and user callbacks run only after this helper has released it.
+    """
+    non_empty = [str(c).strip().lower() for c in candidates if c is not None and str(c).strip()]
+    has_gpu_candidate = not non_empty or any(
+        c in {"auto", "cuda", "rocm"} or c.startswith("cuda:") or c.startswith("rocm:")
+        for c in non_empty
+    )
+    if _asr_in_cpu_worker() or not has_gpu_candidate:
+        return call()
+    if check_breaker and rocm_process_requires_recovery():
+        from ..align.backends.rocm_recovery import rocm_execution_guard
+
+        with rocm_execution_guard():
+            _guard_rocm_polluted_parent(
+                next((c for c in non_empty if c.startswith("cuda") or c == "auto"), "auto"),
+                stage=stage,
+            )
+    if torch_mod is None or not is_rocm(torch_mod):
+        return call()
+    from ..align.backends.rocm_recovery import rocm_execution_guard
+
+    with _capture_ambient_exception(), rocm_execution_guard():
+        if check_breaker:
+            _guard_rocm_polluted_parent(
+                next((c for c in non_empty if c.startswith("cuda") or c == "auto"), "auto"),
+                stage=stage,
+            )
+        ambient = sys.exc_info()[1]
+        try:
+            return call()
+        except AsrGpuError as exc:
+            if _is_asr_source_failure(exc):
+                raise
+            _register_rocm_asr_breaker(torch_mod, exc, *candidates)
+            raise
+        except GpuInferenceError:
+            # Typed product failures (for example a ROCm auto-probe failure
+            # or a source/broken-snapshot error) already carry their own
+            # classification and evidence.  Do not relabel them as a generic
+            # guarded-operation HIP failure.
+            raise
+        except Exception as exc:
+            if _must_preserve_exception(exc) or _is_asr_source_failure(exc):
+                raise
+            if not isinstance(exc, (RuntimeError, NotImplementedError)):
+                raise
+            recoverable = _rocm_runtime_is_recoverable(exc, ambient=ambient)
+            if not recoverable:
+                raise
+            # A raw HIP failure can surface in model placement, input/feature
+            # preparation, or another guarded entry point that did not yet
+            # translate it.  Translate while the lock is still held so the
+            # breaker is published atomically before the exception unwinds.
+            device_hint = next(
+                (
+                    candidate for candidate in candidates
+                    if isinstance(candidate, str)
+                    and candidate.strip().lower().startswith("cuda")
+                ),
+                candidates[0] if candidates else None,
+            )
+            typed = _asr_gpu_error_from(
+                exc, "ROCm ASR 在受保护的 GPU 操作中失败",
+                stage=stage, requested_device=device_hint,
+                actual_device=device_hint,
+            )
+            _register_rocm_asr_breaker(torch_mod, typed, *candidates)
+            raise typed from exc
+
+
 def _run_with_cpu_fallback(
     p: AsrPreset,
     entry: dict[str, Any],
@@ -1492,25 +2534,262 @@ def _run_with_cpu_fallback(
     call_fn: Callable[[dict[str, Any]], Any],
     *,
     cancel: Optional[CancelToken] = None,
+    evidence: Optional[dict[str, Any]] = None,
 ):
+    """Serialize ROCm placement/forward/result work and breaker registration."""
     torch_mod, _ = _import_ml()
-    dev = entry["device"]
-    with torch_mod.inference_mode():
+    raw_device = str(entry.get("device") or "")
+    if not (raw_device.startswith("cuda") and is_rocm(torch_mod)):
+        return _run_with_cpu_fallback_impl(
+            p, entry, device, loader, call_fn, cancel=cancel, evidence=evidence,
+        )
+
+    def _invoke():
+        return _run_with_cpu_fallback_impl(
+            p, entry, device, loader, call_fn, cancel=cancel, evidence=evidence,
+        )
+
+    # The helper registers the broken HIP context before releasing the shared
+    # lock, so a concurrent CTC/ASR operation cannot enter the poisoned PID.
+    return _run_with_rocm_execution_guard(
+        torch_mod, (device, raw_device, entry.get("device")), _invoke,
+    )
+
+
+def _run_with_cpu_fallback_impl(
+    p: AsrPreset,
+    entry: dict[str, Any],
+    device: str,
+    loader: Callable[[str, str], dict[str, Any]],
+    call_fn: Callable[[dict[str, Any]], Any],
+    *,
+    cancel: Optional[CancelToken] = None,
+    evidence: Optional[dict[str, Any]] = None,
+):
+    """Run one ASR forward while preventing ROCm from retrying in a failed PID.
+
+    Apple MPS keeps its historical same-process CPU fallback.  A ROCm CUDA
+    forward failure is raised as :class:`AsrGpuError` and is never reloaded on
+    CPU in this process.  Other devices (including non-ROCm CUDA) propagate
+    their RuntimeError as before.  ``evidence`` (when supplied) receives
+    factual placement and cache information for this individual invocation.
+    """
+    torch_mod, _ = _import_ml()
+
+    def _canonical_device_label(value: Any) -> str:
+        label = _normalize_mps_placement_label(value)
+        if label == "cuda" or label.startswith("cuda:"):
+            if not is_rocm(torch_mod):
+                return label
+            try:
+                return canonical_cuda_device(label, torch=torch_mod)
+            except GpuInferenceError:
+                return label
+        return label
+
+    dev = _canonical_device_label(entry["device"])
+    ev = evidence if evidence is not None else {}
+    attempts: list[dict[str, Any]] = []
+    ev.update({
+        "executed": False,
+        "effective_device": None,
+        "device_verified": False,
+        "model_cache_hit": bool(entry.get("_asr_cache_hit", False)),
+        "fallback_used": False,
+        "attempts": attempts,
+    })
+
+    def placement(cur: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        cur_dev = _canonical_device_label(cur.get("device"))
+        rocm_cuda = cur_dev.startswith("cuda") and bool(is_rocm(torch_mod))
         try:
-            return call_fn(entry)
-        except Cancelled:
+            verified, details = _verify_model_placement(cur, torch_mod)
+        except (RuntimeError, NotImplementedError) as exc:
+            if (_must_preserve_exception(exc)
+                    or not rocm_cuda
+                    or not _rocm_runtime_is_recoverable(exc)):
+                raise
+            # A HIP fault during parameter inspection is a failed GPU
+            # operation, not permission to run the forward anyway.
+            verified, details = False, {
+                "supported": False,
+                "reason": f"parameters_unavailable:{type(exc).__name__}",
+                "expected_device": cur_dev,
+                "parameter_devices": [],
+                "parameter_count": 0,
+                "cause_type": type(exc).__name__,
+            }
+        record = {
+            "device": cur_dev,
+            "verified": bool(verified),
+            "model_cache_hit": bool(cur.get("_asr_cache_hit", False)),
+            **details,
+        }
+        attempts.append(record)
+        if rocm_cuda and not (details.get("supported") is True and verified):
+            actual = ",".join(details.get("parameter_devices") or []) or "unknown"
+            reason = str(details.get("reason") or "placement_unverified")
+            supported = details.get("supported") is True
+            cause_type = (
+                str(details.get("cause_type") or "AsrPlacementMismatch")
+                if not supported else "AsrPlacementMismatch"
+            )
+            err = AsrGpuError(
+                f"ASR 在 {cur_dev} 上无法确认模型参数与目标设备一致（{reason}）；"
+                "ROCm 放置检查必须完整通过后才允许执行",
+                stage="model_placement", requested_device=str(device),
+                actual_device=actual if supported else cur_dev,
+                cause_type=cause_type,
+            )
+            fingerprint = cur.get("_source_snapshot_fingerprint")
+            _pin_error_snapshot(err, cur.get("_source_snapshot"), fingerprint=fingerprint)
+            ev["failure"] = {
+                "type": type(err).__name__, "stage": err.stage,
+                "reason": str(err), "cause_type": cause_type,
+                "device": cur_dev, "model_snapshot": cur.get("_source_snapshot"),
+                "model_snapshot_fingerprint": fingerprint,
+            }
+            ev["attempted_device"] = cur_dev
+            raise err
+        if details.get("supported") and not verified:
+            actual = ",".join(details.get("parameter_devices") or []) or "unknown"
+            err = AsrGpuError(
+                f"ASR 模型实际参数位于 {actual}，与加载器声称的 {cur_dev} 不符；已拒绝执行",
+                stage="model_placement", requested_device=str(device), actual_device=actual,
+                cause_type="AsrPlacementMismatch",
+            )
+            fingerprint = cur.get("_source_snapshot_fingerprint")
+            _pin_error_snapshot(err, cur.get("_source_snapshot"), fingerprint=fingerprint)
+            ev["failure"] = {"type": type(err).__name__, "stage": err.stage,
+                             "reason": str(err), "device": cur_dev, "model_snapshot": cur.get("_source_snapshot"),
+                             "model_snapshot_fingerprint": fingerprint}
+            ev["attempted_device"] = cur_dev
+            raise err
+        return verified, record
+
+    def failed(cur: dict[str, Any], exc: BaseException) -> None:
+        cur_dev = _canonical_device_label(cur.get("device"))
+        ev.update({
+            "executed": False, "effective_device": None, "device_verified": False,
+            "attempted_device": cur_dev,
+            "failure": {"type": type(exc).__name__, "reason": str(exc),
+                        "device": cur_dev,
+                        "model_snapshot": cur.get("_source_snapshot"),
+                        "model_snapshot_fingerprint": cur.get("_source_snapshot_fingerprint")},
+        })
+
+    with _capture_ambient_exception(), torch_mod.inference_mode():
+        try:
+            _guard_rocm_polluted_parent(dev, stage="gpu_forward")
+        except AsrGpuError as exc:
+            _pin_error_snapshot(exc, entry.get("_source_snapshot"),
+                                fingerprint=entry.get("_source_snapshot_fingerprint"))
+            failed(entry, exc)
             raise
-        except (RuntimeError, NotImplementedError):
-            rocm = dev.startswith("cuda") and is_rocm(torch_mod)
-            if dev != "mps" and not rocm:
+        try:
+            verified, _record = placement(entry)
+        except GpuInferenceError:
+            raise
+        if _WORKER_PHASE_SINK is not None:
+            # First real forward follows a successfully loaded/placed model.
+            _WORKER_PHASE_SINK("inferencing")
+        try:
+            result = call_fn(entry)
+        except Cancelled:
+            failed(entry, Cancelled())
+            ev["failure"]["type"] = "Cancelled"
+            raise
+        except GpuInferenceError as exc:
+            _pin_error_snapshot(exc, entry.get("_source_snapshot"),
+                                fingerprint=entry.get("_source_snapshot_fingerprint"))
+            failed(entry, exc)
+            raise
+        except (RuntimeError, NotImplementedError) as exc:
+            attempts[-1]["outcome"] = f"failed:{type(exc).__name__}"
+            failed(entry, exc)
+            if _must_preserve_exception(exc):
+                raise
+            if dev != "mps":
+                if dev.startswith("cuda") and is_rocm(torch_mod):
+                    if not _rocm_runtime_is_recoverable(exc):
+                        raise
+                    err = AsrGpuError(
+                        f"ASR 在 {dev} 上运行失败（{type(exc).__name__}）；"
+                        "ROCm 不在已失败的父进程中回退 CPU，也未更换设备重试",
+                        stage="gpu_forward", requested_device=str(device), actual_device=dev,
+                        cause_type=type(exc).__name__,
+                    )
+                    _pin_error_snapshot(err, entry.get("_source_snapshot"),
+                                        fingerprint=entry.get("_source_snapshot_fingerprint"))
+                    ev["failure"] = {"type": type(err).__name__, "stage": err.stage,
+                                     "reason": str(err), "device": dev,
+                                     "cause_type": type(exc).__name__,
+                                     "model_snapshot": entry.get("_source_snapshot"),
+                                     "model_snapshot_fingerprint": entry.get("_source_snapshot_fingerprint")}
+                    raise err from exc
+                raise
+            if getattr(exc, _HOST_DECODE_ERROR_ATTR, False):
+                # Ordinary tokenizer/text processing errors on MPS are not a
+                # failed accelerator operation and must not evict/replace the
+                # MPS cache entry or rerun generate on CPU.
                 raise
             if cancel is not None:
                 cancel.check()
             cpu_entry = loader(p.model_id, "cpu")
+            # Preserve the legacy non-ROCm MPS fallback cache behavior.
+            # Resolve outside _LOCK so _ROCM_EXEC_LOCK is never nested inside _LOCK.
+            resolved_cache_dev = resolve_device(device)
             with _LOCK:
-                _ASR_CACHE[(p.engine, p.model_id, resolve_device(device))] = cpu_entry
+                _ASR_CACHE[(p.engine, p.model_id, resolved_cache_dev)] = cpu_entry
                 _ASR_CACHE[(p.engine, p.model_id, dev)] = cpu_entry
-            return call_fn(cpu_entry)
+            try:
+                cpu_verified, _cpu_record = placement(cpu_entry)
+            except GpuInferenceError:
+                raise
+            try:
+                result = call_fn(cpu_entry)
+            except Cancelled:
+                failed(cpu_entry, Cancelled())
+                ev["failure"]["type"] = "Cancelled"
+                raise
+            except GpuInferenceError as cpu_exc:
+                failed(cpu_entry, cpu_exc)
+                raise
+            except (RuntimeError, NotImplementedError) as cpu_exc:
+                attempts[-1]["outcome"] = f"failed:{type(cpu_exc).__name__}"
+                failed(cpu_entry, cpu_exc)
+                raise
+            ev.update({
+                "executed": True,
+                "effective_device": str(cpu_entry.get("device")),
+                "device_verified": bool(cpu_verified),
+                "model_cache_hit": bool(cpu_entry.get("_asr_cache_hit", False)),
+                "fallback_used": True,
+                "fallback_from": dev,
+                "fallback_reason": type(exc).__name__,
+                "attempted_device": str(cpu_entry.get("device")),
+                "model_snapshot": cpu_entry.get("_source_snapshot"),
+                "model_snapshot_fingerprint": cpu_entry.get("_source_snapshot_fingerprint"),
+                "loaded_model_snapshot": cpu_entry.get("_source_snapshot"),
+                "loaded_model_snapshot_fingerprint": cpu_entry.get("_source_snapshot_fingerprint"),
+            })
+            ev.pop("failure", None)
+            attempts[-1]["outcome"] = "succeeded"
+            return result
+        ev.update({
+            "executed": True,
+            "effective_device": dev,
+            "device_verified": bool(verified),
+            "model_cache_hit": bool(entry.get("_asr_cache_hit", False)),
+            "attempted_device": dev,
+            "model_snapshot": entry.get("_source_snapshot"),
+            "model_snapshot_fingerprint": entry.get("_source_snapshot_fingerprint"),
+            "loaded_model_snapshot": entry.get("_source_snapshot"),
+            "loaded_model_snapshot_fingerprint": entry.get("_source_snapshot_fingerprint"),
+        })
+        ev.pop("failure", None)
+        attempts[-1]["outcome"] = "succeeded"
+        return result
 
 
 def _prep_slice(audio_16k: np.ndarray, *, min_s: float = MIN_SLICE_SECONDS) -> Optional[np.ndarray]:
@@ -1551,32 +2830,47 @@ def _cancel_stopping_criteria(
     return list_cls([_CancelCriteria()])
 
 
-def _transcribe_whisper(p: AsrPreset, x: np.ndarray, device: str, cancel: Optional[CancelToken]) -> str:
-    entry = load_whisper_asr(p.model_id, device=device, cancel=cancel)
+def _transcribe_whisper(
+    p: AsrPreset, x: np.ndarray, device: str, cancel: Optional[CancelToken],
+    evidence: Optional[dict[str, Any]] = None,
+    snapshot_pin: Any = None,
+) -> str:
+    if snapshot_pin is None:
+        entry = load_whisper_asr(p.model_id, device=device, cancel=cancel)
+    else:
+        entry = load_whisper_asr(p.model_id, device=device, cancel=cancel, snapshot_pin=snapshot_pin)
     if cancel is not None:
         cancel.check()
     _install_whisper_warning_filter()
     torch_mod, transformers_mod = _import_ml()
     processor = entry["processor"]
-    fe = getattr(processor, "feature_extractor", processor)
-    try:
-        feats = fe(x, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
-    except TypeError:
-        feats = fe(x, sampling_rate=16000, return_tensors="pt")
-    input_features = feats.input_features
-    attention_mask = getattr(feats, "attention_mask", None)
-    gen_kwargs: dict[str, Any] = {
-        "max_new_tokens": 128,
-        "num_beams": 2,
-        "no_repeat_ngram_size": 4,
-        "condition_on_prev_tokens": False,
-    }
-    if getattr(getattr(entry["model"], "generation_config", None), "lang_to_id", None):
-        gen_kwargs["language"] = "ja"
-        gen_kwargs["task"] = "transcribe"
-    criteria = _cancel_stopping_criteria(transformers_mod, cancel, torch_mod)
-    if criteria:
-        gen_kwargs["stopping_criteria"] = criteria
+
+    def _prepare_inputs() -> tuple[Any, Any, dict[str, Any]]:
+        fe = getattr(processor, "feature_extractor", processor)
+        try:
+            feats = fe(x, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
+        except TypeError:
+            feats = fe(x, sampling_rate=16000, return_tensors="pt")
+        prepared_features = feats.input_features
+        prepared_mask = getattr(feats, "attention_mask", None)
+        prepared_kwargs: dict[str, Any] = {
+            "max_new_tokens": 128,
+            "num_beams": 2,
+            "no_repeat_ngram_size": 4,
+            "condition_on_prev_tokens": False,
+        }
+        if getattr(getattr(entry["model"], "generation_config", None), "lang_to_id", None):
+            prepared_kwargs["language"] = "ja"
+            prepared_kwargs["task"] = "transcribe"
+        prepared_criteria = _cancel_stopping_criteria(transformers_mod, cancel, torch_mod)
+        if prepared_criteria:
+            prepared_kwargs["stopping_criteria"] = prepared_criteria
+        return prepared_features, prepared_mask, prepared_kwargs
+
+    input_features, attention_mask, gen_kwargs = _run_with_rocm_execution_guard(
+        torch_mod, (entry.get("device"),), _prepare_inputs,
+        stage="gpu_forward",
+    )
     if cancel is not None:
         cancel.check()
 
@@ -1584,13 +2878,23 @@ def _transcribe_whisper(p: AsrPreset, x: np.ndarray, device: str, cancel: Option
         kw = dict(gen_kwargs)
         if attention_mask is not None:
             kw["attention_mask"] = attention_mask.to(device=cur["device"])
-        return cur["model"].generate(input_features.to(device=cur["device"], dtype=cur["dtype"]), **kw)
+        ids = cur["model"].generate(input_features.to(device=cur["device"], dtype=cur["dtype"]), **kw)
+        # Token extraction, device-to-host synchronisation and detokenisation
+        # can be where a deferred HIP fault surfaces.  Keep them inside the
+        # protected invocation so success is recorded only after the text is
+        # actually usable on the host.
+        if cancel is not None:
+            cancel.check()
+        raw = _run_asr_host_decode(
+            lambda: processor.batch_decode(ids, skip_special_tokens=True)[0]
+        )
+        return _run_asr_host_decode(
+            lambda: normalize_asr_to_hiragana(raw, p.output_script)
+        )
 
-    ids = _run_with_cpu_fallback(p, entry, device, load_whisper_asr, _run, cancel=cancel)
-    if cancel is not None:
-        cancel.check()
-    raw = processor.batch_decode(ids, skip_special_tokens=True)[0]
-    return normalize_asr_to_hiragana(raw, p.output_script)
+    return _run_with_cpu_fallback(
+        p, entry, device, load_whisper_asr, _run, cancel=cancel, evidence=evidence,
+    )
 
 
 def _transcribe_qwen2_5_omni(
@@ -1599,21 +2903,34 @@ def _transcribe_qwen2_5_omni(
     device: str,
     lyric_text: str,
     cancel: Optional[CancelToken],
+    evidence: Optional[dict[str, Any]] = None,
+    snapshot_pin: Any = None,
 ) -> str:
-    entry = load_qwen2_5_omni(p.model_id, device=device, cancel=cancel)
+    if snapshot_pin is None:
+        entry = load_qwen2_5_omni(p.model_id, device=device, cancel=cancel)
+    else:
+        entry = load_qwen2_5_omni(p.model_id, device=device, cancel=cancel, snapshot_pin=snapshot_pin)
     if cancel is not None:
         cancel.check()
     torch_mod, transformers_mod = _import_ml()
     processor = entry["processor"]
     sys_prompt, user_prompt = _build_qwen2_5_omni_prompt(lyric_text)
-    conversations = [
-        {"role": "system", "content": [{"type": "text", "text": sys_prompt}]},
-        {"role": "user", "content": [{"type": "audio", "audio": x}, {"type": "text", "text": user_prompt}]},
-    ]
-    text_prompt = processor.apply_chat_template(conversations, add_generation_prompt=True, tokenize=False)
-    inputs = processor(text=[text_prompt], audio=[x], padding=True, return_tensors="pt")
-    input_len = int(inputs["input_ids"].shape[1])
-    tok = processor.tokenizer
+
+    def _prepare_inputs() -> tuple[Any, int, Any]:
+        conversations = [
+            {"role": "system", "content": [{"type": "text", "text": sys_prompt}]},
+            {"role": "user", "content": [{"type": "audio", "audio": x}, {"type": "text", "text": user_prompt}]},
+        ]
+        text_prompt = processor.apply_chat_template(
+            conversations, add_generation_prompt=True, tokenize=False,
+        )
+        prepared = processor(text=[text_prompt], audio=[x], padding=True, return_tensors="pt")
+        return prepared, int(prepared["input_ids"].shape[1]), processor.tokenizer
+
+    inputs, input_len, tok = _run_with_rocm_execution_guard(
+        torch_mod, (entry.get("device"),), _prepare_inputs,
+        stage="gpu_forward",
+    )
     if cancel is not None:
         cancel.check()
 
@@ -1621,7 +2938,7 @@ def _transcribe_qwen2_5_omni(
 
     def _run(cur: dict[str, Any]):
         moved = _move_inputs(inputs, torch_mod, cur["device"], cur["dtype"])
-        return cur["model"].generate(
+        out_ids = cur["model"].generate(
             **moved,
             max_new_tokens=160,
             do_sample=False,
@@ -1629,28 +2946,52 @@ def _transcribe_qwen2_5_omni(
             pad_token_id=tok.pad_token_id,
             **({"stopping_criteria": criteria} if criteria else {}),
         )
+        if cancel is not None:
+            cancel.check()
+        def _decode_text() -> str:
+            seqs = getattr(out_ids, "sequences", out_ids)
+            raw = processor.batch_decode(
+                seqs[:, input_len:], skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0]
+            return normalize_asr_to_hiragana(raw, "mixed")
 
-    out_ids = _run_with_cpu_fallback(p, entry, device, load_qwen2_5_omni, _run, cancel=cancel)
-    if cancel is not None:
-        cancel.check()
-    seqs = getattr(out_ids, "sequences", out_ids)
-    raw = processor.batch_decode(seqs[:, input_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-    return normalize_asr_to_hiragana(raw, "mixed")
+        return _run_asr_host_decode(_decode_text)
+
+    return _run_with_cpu_fallback(
+        p, entry, device, load_qwen2_5_omni, _run, cancel=cancel, evidence=evidence,
+    )
 
 
-def _transcribe_qwen3_asr(p: AsrPreset, x: np.ndarray, device: str, cancel: Optional[CancelToken]) -> str:
-    entry = load_qwen3_asr(p.model_id, device=device, cancel=cancel)
+def _transcribe_qwen3_asr(
+    p: AsrPreset, x: np.ndarray, device: str, cancel: Optional[CancelToken],
+    evidence: Optional[dict[str, Any]] = None,
+    snapshot_pin: Any = None,
+) -> str:
+    if snapshot_pin is None:
+        entry = load_qwen3_asr(p.model_id, device=device, cancel=cancel)
+    else:
+        entry = load_qwen3_asr(p.model_id, device=device, cancel=cancel, snapshot_pin=snapshot_pin)
     if cancel is not None:
         cancel.check()
     torch_mod, transformers_mod = _import_ml()
     processor = entry["processor"]
-    msgs = [
-        {"role": "system", "content": ""},
-        {"role": "user", "content": [{"type": "audio", "audio": ""}]},
-    ]
-    prompt = processor.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False) + "language Japanese<asr_text>"
-    inputs = processor(text=[prompt], audio=[x], return_tensors="pt", padding=True)
-    input_len = int(inputs["input_ids"].shape[1])
+
+    def _prepare_inputs() -> tuple[Any, int]:
+        msgs = [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": [{"type": "audio", "audio": ""}]},
+        ]
+        prompt = processor.apply_chat_template(
+            msgs, add_generation_prompt=True, tokenize=False,
+        ) + "language Japanese<asr_text>"
+        prepared = processor(text=[prompt], audio=[x], return_tensors="pt", padding=True)
+        return prepared, int(prepared["input_ids"].shape[1])
+
+    inputs, input_len = _run_with_rocm_execution_guard(
+        torch_mod, (entry.get("device"),), _prepare_inputs,
+        stage="gpu_forward",
+    )
     if cancel is not None:
         cancel.check()
 
@@ -1658,18 +2999,28 @@ def _transcribe_qwen3_asr(p: AsrPreset, x: np.ndarray, device: str, cancel: Opti
 
     def _run(cur: dict[str, Any]):
         moved = _move_inputs(inputs, torch_mod, cur["device"], cur["dtype"])
-        return cur["model"].generate(
+        out_ids = cur["model"].generate(
             **moved,
             max_new_tokens=160,
             **({"stopping_criteria": criteria} if criteria else {}),
         )
+        if cancel is not None:
+            cancel.check()
+        def _decode_text() -> str:
+            seqs = getattr(out_ids, "sequences", out_ids)
+            raw = processor.batch_decode(
+                seqs[:, input_len:], skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0]
+            return normalize_asr_to_hiragana(
+                _parse_qwen3_asr_output(raw), "mixed"
+            )
 
-    out_ids = _run_with_cpu_fallback(p, entry, device, load_qwen3_asr, _run, cancel=cancel)
-    if cancel is not None:
-        cancel.check()
-    seqs = getattr(out_ids, "sequences", out_ids)
-    raw = processor.batch_decode(seqs[:, input_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-    return normalize_asr_to_hiragana(_parse_qwen3_asr_output(raw), "mixed")
+        return _run_asr_host_decode(_decode_text)
+
+    return _run_with_cpu_fallback(
+        p, entry, device, load_qwen3_asr, _run, cancel=cancel, evidence=evidence,
+    )
 
 
 def transcribe_slice(
@@ -1679,24 +3030,617 @@ def transcribe_slice(
     device: str = "auto",
     lyric_text: str = "",
     cancel: Optional[CancelToken] = None,
+    evidence_out: Optional[dict[str, Any]] = None,
+    _cpu_fallback_budgets: Any = None,
+    fallback_session: Any = None,
+    snapshot_pin: Any = None,
+    preprocessed: bool = False,
 ) -> str:
-    """Transcribe a 16 kHz mono audio slice to normalized hiragana."""
+    """Transcribe a 16 kHz mono audio slice to normalized hiragana.
+
+    ``evidence_out`` optionally records factual per-invocation execution
+    information (requested/resolved device, verified placement, model-cache
+    reuse and whether a forward actually ran).  The return type is unchanged.
+    ``fallback_session`` lets a caller reuse one job-scoped isolated CPU worker.
+    Internal CPU workers pass an already-verified ``snapshot_pin`` and
+    ``preprocessed=True`` for the worker's validated float32 audio; the latter
+    bypasses preparation but still enforces all slice shape/dtype/range bounds.
+    """
+    # Pure-text configuration validation precedes every guard, import, audio
+    # preparation or backend query.  A malformed CUDA request is never allowed
+    # to reach a CPU worker.
+    _validate_asr_device_request(device)
+    requested_key = normalize_torch_device_request(device)
+    worker_child = _asr_in_cpu_worker()
+    if worker_child and requested_key != "cpu":
+        raise RuntimeError("isolated ASR CPU worker only accepts explicit device='cpu'")
+    if fallback_session is not None and getattr(fallback_session, "closed", False):
+        raise RuntimeError("ASR CPU fallback session is already closed")
+    if evidence_out is not None:
+        evidence_out.clear()
+        evidence_out.update({
+            "schema": 1,
+            "requested_device": str(device),
+            "resolved_device": None,
+            "executed": False,
+            "effective_device": None,
+            "device_verified": False,
+            "model_cache_hit": False,
+            "fallback_used": False,
+            "attempts": [],
+        })
     if cancel is not None:
         cancel.check()
     p = get_preset(preset)
     if p.engine == "mms_dict":
         raise ValueError("mms-dict 预设无需调用神经 ASR 模型")
     min_s = 0.5 if p.engine == "qwen3_asr" else MIN_SLICE_SECONDS
-    x = _prep_slice(audio_16k, min_s=min_s)
+    if preprocessed:
+        x = _validate_preprocessed_slice(audio_16k)
+    else:
+        x = _prep_slice(audio_16k, min_s=min_s)
     if x is None:
+        if evidence_out is not None:
+            evidence_out["reason"] = "empty_or_silent_slice"
         return ""
-    if p.engine == "whisper":
-        return _transcribe_whisper(p, x, device, cancel)
-    if p.engine == "qwen2_5_omni":
-        return _transcribe_qwen2_5_omni(p, x, device, lyric_text, cancel)
-    if p.engine == "qwen3_asr":
-        return _transcribe_qwen3_asr(p, x, device, cancel)
-    raise ValueError(f"不支持的 ASR 引擎：{p.engine}")
+
+    active_session: Any = None
+    if not worker_child:
+        from .asr_cpu_worker import (
+            AsrCpuFallbackError as _AsrCpuFallbackError,
+            _asr_pin_failure as _make_asr_pin_failure,
+            _snapshot_error_is_unavailable,
+        )
+
+        def _record_prepare_failure(exc: BaseException) -> None:
+            if evidence_out is None:
+                return
+            record: dict[str, Any] = {
+                "type": type(exc).__name__,
+                "stage": getattr(exc, "stage", None) or "cpu_prepare",
+                "reason": str(exc),
+                "reason_code": getattr(exc, "reason_code", None) or "cpu_prepare_failed",
+                "cleanup": bool(getattr(exc, "cleanup", False)),
+            }
+            cause = getattr(exc, "__cause__", None)
+            if cause is not None:
+                record["cause_type"] = type(cause).__name__
+            pin = getattr(active_session, "pin", None) if active_session is not None else None
+            if pin is not None:
+                record["model_snapshot"] = pin.path
+                record["model_snapshot_fingerprint"] = pin.fingerprint
+                evidence_out["model_snapshot"] = pin.path
+                evidence_out["model_snapshot_fingerprint"] = pin.fingerprint
+            if active_session is not None and getattr(active_session, "closed", False):
+                confirmed = bool(getattr(active_session, "cleanup_confirmed", False))
+                spawned = getattr(active_session, "worker_pid", None) is not None
+                evidence_out["fallback_session_closed"] = True
+                evidence_out["fallback_cleanup_confirmed"] = confirmed
+                evidence_out["fallback_session_terminal_reason"] = record["reason_code"]
+                evidence_out["fallback_worker_spawned"] = spawned
+                if confirmed:
+                    evidence_out["fallback_worker_reaped"] = bool(spawned)
+                    evidence_out["fallback_worker_reap_pending"] = False
+            evidence_out["failure"] = record
+
+        def _publish_confirmed_preparation_failure(
+            exc: BaseException, failure_stage: str, failure_type: str,
+        ) -> None:
+            """Emit the confirmed-GPU-failure terminal even if setup failed.
+
+            This uses the same run-scoped notice identity.  It is deliberately
+            side-effect-free for non-ROCm paths, which never reach here.
+            """
+            nonlocal active_session
+            owner = active_session
+            if owner is None and fallback_session is not None:
+                factory = getattr(fallback_session, "get_or_create", None)
+                owner = factory() if callable(factory) else fallback_session
+                active_session = owner
+            if owner is None or not callable(getattr(owner, "fail_preparation", None)):
+                from .asr_cpu_worker import AsrCpuFallbackSession as _Session
+                owner = _Session(preset_name=p.name, budgets=_cpu_fallback_budgets)
+                active_session = owner
+            owner.fail_preparation(
+                exc, failure_stage=str(failure_stage or "gpu_device_probe"),
+                failure_type=str(failure_type or "AsrGpuError"),
+            )
+            if evidence_out is not None and getattr(owner, "closed", False):
+                confirmed = bool(getattr(owner, "cleanup_confirmed", False))
+                spawned = getattr(owner, "worker_pid", None) is not None
+                evidence_out["fallback_session_closed"] = True
+                evidence_out["fallback_cleanup_confirmed"] = confirmed
+                evidence_out["fallback_session_terminal_reason"] = (
+                    getattr(exc, "reason_code", None) or "cpu_prepare_failed"
+                )
+                evidence_out["fallback_worker_spawned"] = spawned
+                if confirmed:
+                    evidence_out["fallback_worker_reaped"] = bool(spawned)
+                    evidence_out["fallback_worker_reap_pending"] = False
+
+        def _ensure_process_pin(
+            notification_stage: str = "gpu_device_probe",
+            notification_type: str = "AsrGpuError",
+            publish_failure: bool = False,
+        ) -> None:
+            """Select/verify the process pin once without touching any session."""
+            nonlocal snapshot_pin
+            if snapshot_pin is not None:
+                # A worker/session pin was already verified while preparing
+                # this run.  Adopt it without hashing the same files again in
+                # the parent; the actual loader verifies the bytes it loads.
+                try:
+                    snapshot_pin = _adopt_verified_session_pin(
+                        p, snapshot_pin,
+                        cancel=cancel,
+                        deadline=_snapshot_verify_deadline(_cpu_fallback_budgets),
+                    )
+                except _AsrCpuFallbackError as exc:
+                    _record_prepare_failure(exc)
+                    if publish_failure:
+                        _publish_confirmed_preparation_failure(
+                            exc, notification_stage, notification_type,
+                        )
+                    raise
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if type(exc).__name__ == "Cancelled":
+                        raise
+                    typed = _make_asr_pin_failure(
+                        "ASR 固定模型快照准备失败", exc,
+                        source_unavailable=_snapshot_error_is_unavailable(exc),
+                    )
+                    _record_prepare_failure(typed)
+                    if publish_failure:
+                        _publish_confirmed_preparation_failure(
+                            typed, notification_stage, notification_type,
+                        )
+                    raise typed from exc
+                return
+            try:
+                snapshot_pin = _call_with_supported_kwargs(
+                    _ensure_asr_snapshot_pin,
+                    {},
+                    {
+                        "cancel": cancel,
+                        "deadline": _snapshot_verify_deadline(_cpu_fallback_budgets),
+                    },
+                    required_args=(p,),
+                )
+            except _AsrCpuFallbackError as exc:
+                _record_prepare_failure(exc)
+                if publish_failure:
+                    _publish_confirmed_preparation_failure(
+                        exc, notification_stage, notification_type,
+                    )
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                if type(exc).__name__ == "Cancelled":
+                    raise
+                typed = _make_asr_pin_failure(
+                    "ASR 固定模型快照准备失败", exc,
+                    source_unavailable=_snapshot_error_is_unavailable(exc),
+                )
+                _record_prepare_failure(typed)
+                if publish_failure:
+                    _publish_confirmed_preparation_failure(
+                        typed, notification_stage, notification_type,
+                    )
+                raise typed from exc
+            if evidence_out is not None and snapshot_pin is not None:
+                evidence_out["model_snapshot"] = snapshot_pin.path
+                evidence_out["model_snapshot_fingerprint"] = snapshot_pin.fingerprint
+
+        def _prepare_confirmed_rocm_session(
+            notification_stage: str = "gpu_device_probe",
+            notification_type: str = "AsrGpuError",
+            publish_failure: bool = True,
+        ) -> None:
+            """Create/prepare the fallback session only after ROCm GPU confirmation."""
+            nonlocal snapshot_pin, active_session
+            if fallback_session is None:
+                return
+            preflight_path: Optional[str] = None
+            if snapshot_pin is None and getattr(fallback_session, "pin", None) is None:
+                # Creating a reusable session is meaningful only after the
+                # local snapshot has been located.  A missing/broken source
+                # stays a preparation failure (no notice identity/owner).
+                # The session then builds the complete manifest once; the
+                # process pin adopts that verified result below.
+                try:
+                    located = find_local_snapshot(p.model_id)
+                except _AsrCpuFallbackError as exc:
+                    _record_prepare_failure(exc)
+                    raise
+                except (OSError, ValueError, RuntimeError) as exc:
+                    if type(exc).__name__ == "Cancelled":
+                        raise
+                    typed = _make_asr_pin_failure(
+                        "ASR 无法定位可固定的本地完整模型快照", exc,
+                        source_unavailable=_snapshot_error_is_unavailable(exc),
+                    )
+                    _record_prepare_failure(typed)
+                    raise typed from exc
+                if located is None:
+                    typed = _make_asr_pin_failure(
+                        "ASR 模型没有可供独立 CPU 进程使用的本地完整快照",
+                        FileNotFoundError("local ASR snapshot is unavailable"),
+                        source_unavailable=True,
+                    )
+                    _record_prepare_failure(typed)
+                    raise typed
+                preflight_path = str(located)
+            factory = getattr(fallback_session, "get_or_create", None)
+            if callable(factory):
+                if active_session is None:
+                    active_session = factory()
+            elif active_session is None:
+                active_session = fallback_session
+            assert active_session is not None
+            try:
+                seeded_path = (
+                    preflight_path if preflight_path is not None
+                    else snapshot_pin.path if snapshot_pin is not None else None
+                )
+                seeded_fingerprint = (
+                    snapshot_pin.fingerprint if snapshot_pin is not None else None
+                )
+                snapshot_pin = _call_with_supported_kwargs(
+                    active_session.prepare_before_gpu,
+                    {"snapshot_path": seeded_path, "expected_fingerprint": seeded_fingerprint},
+                    {"cancel": cancel, "deadline": _snapshot_verify_deadline(_cpu_fallback_budgets)},
+                )
+            except _AsrCpuFallbackError as exc:
+                _record_prepare_failure(exc)
+                if publish_failure:
+                    _publish_confirmed_preparation_failure(
+                        exc, notification_stage, notification_type,
+                    )
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                if type(exc).__name__ == "Cancelled":
+                    raise
+                typed = _make_asr_pin_failure(
+                    "ASR 固定模型快照准备失败", exc,
+                    source_unavailable=_snapshot_error_is_unavailable(exc),
+                )
+                _record_prepare_failure(typed)
+                if publish_failure:
+                    _publish_confirmed_preparation_failure(
+                        typed, notification_stage, notification_type,
+                    )
+                raise typed from exc
+            if evidence_out is not None and snapshot_pin is not None:
+                evidence_out["model_snapshot"] = snapshot_pin.path
+                evidence_out["model_snapshot_fingerprint"] = snapshot_pin.fingerprint
+
+        if fallback_session is not None and bool(
+            getattr(fallback_session, "cpu_route_locked", False)
+        ):
+            # Once this run actually selected the CPU worker, remain on it for
+            # every later valid slice: no resolver/probe/GPU re-entry at all.
+            route_owner = getattr(fallback_session, "session", None) or fallback_session
+            route_pin = getattr(route_owner, "pin", None)
+            if evidence_out is not None and route_pin is not None:
+                evidence_out["model_snapshot"] = route_pin.path
+                evidence_out["model_snapshot_fingerprint"] = route_pin.fingerprint
+            return route_owner.transcribe(
+                x, lyric_text=lyric_text,
+                failure_stage=str(getattr(
+                    fallback_session, "cpu_failure_stage", "gpu_forward",
+                )),
+                failure_type=str(getattr(
+                    fallback_session, "cpu_failure_type", "AsrGpuError",
+                )),
+                evidence=evidence_out, cancel=cancel,
+            ).text
+
+    def _run_cpu_fallback(exc: BaseException, default_stage: str) -> str:
+        failure_stage = str(getattr(exc, "stage", None) or default_stage)
+        failure_type = type(exc).__name__
+        from .asr_cpu_worker import (
+            AsrCpuFallbackError as _FallbackError,
+            _asr_pin_failure,
+            _snapshot_error_is_unavailable,
+        )
+
+        def _record_fallback_pin_failure(failure: BaseException) -> None:
+            if evidence_out is None:
+                return
+            record: dict[str, Any] = {
+                "type": type(failure).__name__,
+                "stage": getattr(failure, "stage", None) or "cpu_prepare",
+                "reason": str(failure),
+                "reason_code": getattr(failure, "reason_code", None) or "cpu_prepare_failed",
+                "cleanup": bool(getattr(failure, "cleanup", False)),
+            }
+            cause = getattr(failure, "__cause__", None)
+            if cause is not None:
+                record["cause_type"] = type(cause).__name__
+            if active_session is not None and getattr(active_session, "closed", False):
+                confirmed = bool(getattr(active_session, "cleanup_confirmed", False))
+                spawned = getattr(active_session, "worker_pid", None) is not None
+                evidence_out["fallback_session_closed"] = True
+                evidence_out["fallback_cleanup_confirmed"] = confirmed
+                evidence_out["fallback_session_terminal_reason"] = record["reason_code"]
+                evidence_out["fallback_worker_spawned"] = spawned
+                if confirmed:
+                    evidence_out["fallback_worker_reaped"] = bool(spawned)
+                    evidence_out["fallback_worker_reap_pending"] = False
+            # The primary GPU failure stays intact; attach the CPU fallback's
+            # preparation failure alongside it instead of erasing evidence.
+            primary = evidence_out.get("failure")
+            if isinstance(primary, dict):
+                primary["fallback_failure"] = record
+            evidence_out["fallback_failure"] = record
+
+        try:
+            # A failed forward may have raced an on-disk replacement after
+            # the pre-forward verification.  Re-verify at this process/worker
+            # hand-off boundary before reusing the pinned model on CPU.
+            pin = _fallback_snapshot_pin(
+                p,
+                snapshot_path=getattr(exc, "model_snapshot", None),
+                expected_fingerprint=getattr(exc, "model_snapshot_fingerprint", None),
+                session=active_session,
+                cancel=cancel,
+                deadline=_snapshot_verify_deadline(_cpu_fallback_budgets),
+            )
+        except _FallbackError as pin_exc:
+            _record_fallback_pin_failure(pin_exc)
+            if not worker_child:
+                _publish_confirmed_preparation_failure(
+                    pin_exc, failure_stage, failure_type,
+                )
+            raise
+        except (OSError, ValueError, RuntimeError) as pin_exc:
+            if type(pin_exc).__name__ == "Cancelled":
+                raise
+            typed = _asr_pin_failure(
+                "CPU 回退无法准备固定模型快照", pin_exc,
+                source_unavailable=_snapshot_error_is_unavailable(pin_exc),
+            )
+            _record_fallback_pin_failure(typed)
+            if not worker_child:
+                _publish_confirmed_preparation_failure(
+                    typed, failure_stage, failure_type,
+                )
+            raise typed from pin_exc
+        if evidence_out is not None and pin is not None:
+            evidence_out["model_snapshot"] = pin.path
+            evidence_out["model_snapshot_fingerprint"] = pin.fingerprint
+            failure_record = evidence_out.get("failure")
+            if isinstance(failure_record, dict):
+                failure_record["model_snapshot"] = pin.path
+                failure_record["model_snapshot_fingerprint"] = pin.fingerprint
+        if active_session is not None:
+            return active_session.transcribe(
+                x, lyric_text=lyric_text, failure_stage=failure_stage,
+                failure_type=failure_type, evidence=evidence_out, cancel=cancel,
+            ).text
+        from .asr_cpu_worker import run_asr_cpu_fallback
+        return run_asr_cpu_fallback(
+            preset_name=p.name, audio_16k=x, lyric_text=lyric_text,
+            failure_stage=failure_stage, failure_type=failure_type,
+            evidence=evidence_out, cancel=cancel, budgets=_cpu_fallback_budgets,
+            snapshot_path=getattr(exc, "model_snapshot", None),
+            snapshot_pin=pin,
+        ).text
+
+    # Importing torch to classify the backend is not a GPU operation.  A
+    # missing optional ML stack remains on the legacy non-ROCm path; the
+    # original resolve/canonicalization call below still raises its usual
+    # RuntimeError.  Crucially, no session is created or prepared here.
+    rocm_torch = False
+    preloaded_torch: Any = None
+    if not worker_child and _rocm_gpu_candidate(device):
+        try:
+            preloaded_torch, _ = _import_ml()
+        except RuntimeError:
+            preloaded_torch = None
+        if preloaded_torch is not None:
+            rocm_torch = bool(is_rocm(preloaded_torch))
+
+    rocm_gpu = False
+    resolved: Any = None
+    session_prepared = False
+    forward_started = False
+
+    def _gpu_attempt() -> str:
+        """All parent-side GPU work; probe/pin stay unlocked, dispatch locks inside engines."""
+        nonlocal resolved, rocm_gpu, session_prepared, forward_started, active_session, snapshot_pin
+        from ..align.backends.rocm_recovery import rocm_execution_guard
+
+        if rocm_torch or (not worker_child and _rocm_gpu_candidate(device) and rocm_process_requires_recovery()):
+            with rocm_execution_guard():
+                breaker = bool(rocm_process_requires_recovery())
+            if breaker:
+                # A tripped breaker is itself proof that this process already
+                # entered ROCm GPU work.  Pin via the run session before the
+                # guard refusal reaches the reusable CPU worker.
+                _prepare_confirmed_rocm_session("gpu_device_probe", "AsrGpuError")
+                _ensure_process_pin(
+                    "gpu_device_probe", "AsrGpuError",
+                    publish_failure=(
+                        active_session is not None or fallback_session is not None
+                    ),
+                )
+                session_prepared = True
+                with rocm_execution_guard():
+                    _guard_rocm_polluted_parent(
+                        device, stage="gpu_device_probe", requires_recovery=breaker,
+                    )
+        # Resolve outside _ROCM_EXEC_LOCK so child _card_runs probes never stall
+        # unrelated diagnostics or concurrent GPU threads.
+        resolved = resolve_device(device)
+        if isinstance(resolved, str) and resolved.startswith("cuda"):
+            torch_mod = preloaded_torch if preloaded_torch is not None else _import_ml()[0]
+            rocm_gpu = bool(is_rocm(torch_mod))
+            if rocm_gpu and not session_prepared:
+                # The resolver has now confirmed an actual ROCm CUDA path;
+                # only here may the run-scoped fallback session be born.
+                # Inspect the caller-supplied session BEFORE checking
+                # ``_prepared_before_gpu`` so multi-slice healthy GPU runs
+                # actually reuse the first slice's verified pin without
+                # re-hashing multi-GB weights on every lyric line.
+                existing_session = active_session
+                if existing_session is None and fallback_session is not None:
+                    if callable(getattr(fallback_session, "get_or_create", None)):
+                        existing_session = getattr(fallback_session, "session", None)
+                    else:
+                        existing_session = fallback_session
+                already_pinned = bool(
+                    existing_session is not None
+                    and getattr(existing_session, "_pin", None) is not None
+                    and getattr(existing_session, "_prepared_before_gpu", False)
+                )
+                if already_pinned:
+                    active_session = existing_session
+                    if snapshot_pin is None:
+                        snapshot_pin = getattr(existing_session, "pin", None)
+                    if evidence_out is not None and snapshot_pin is not None:
+                        evidence_out["model_snapshot"] = snapshot_pin.path
+                        evidence_out["model_snapshot_fingerprint"] = snapshot_pin.fingerprint
+                else:
+                    _prepare_confirmed_rocm_session(
+                        "gpu_device_probe", "AsrGpuError",
+                        publish_failure=False,
+                    )
+                    if active_session is not None:
+                        active_session._prepared_before_gpu = True
+                _ensure_process_pin(
+                    "gpu_device_probe", "AsrGpuError",
+                    publish_failure=False,
+                )
+                session_prepared = True
+            if rocm_gpu:
+                with rocm_execution_guard():
+                    _guard_rocm_polluted_parent(
+                        resolved, stage="gpu_device_probe",
+                    )
+                    try:
+                        resolved = canonical_cuda_device(resolved, torch=torch_mod)
+                    except GpuInferenceError as norm_exc:
+                        _register_rocm_asr_breaker(torch_mod, norm_exc, device, resolved)
+                        typed = AsrGpuError(
+                            f"ROCm ASR 无法规范化 CUDA 设备 {resolved!r}（{type(norm_exc).__name__}）",
+                            stage="gpu_device_probe", requested_device=str(device),
+                            actual_device=str(resolved), cause_type=type(norm_exc).__name__,
+                        )
+                        if snapshot_pin is not None:
+                            _pin_error_snapshot(typed, snapshot_pin.path, pin=snapshot_pin)
+                        raise typed from norm_exc
+        if evidence_out is not None:
+            evidence_out["resolved_device"] = resolved
+        call_pin_token = _ACTIVE_CALL_SNAPSHOT_PIN.set(snapshot_pin)
+        verified_token = _ACTIVE_CALL_VERIFIED_SNAPSHOT.set(
+            None if snapshot_pin is None
+            else (str(snapshot_pin.path), str(snapshot_pin.fingerprint))
+        )
+        forward_started = True
+        ambient_dispatch = sys.exc_info()[1]
+        try:
+            # Every engine returns only after its ROCm result carrier has been
+            # synchronised and decoded into ordinary CPU strings.  Returning
+            # from this guarded call is therefore the first safe success point.
+            if p.engine == "whisper":
+                return _transcribe_whisper(p, x, resolved, cancel, evidence=evidence_out)
+            if p.engine == "qwen2_5_omni":
+                return _transcribe_qwen2_5_omni(p, x, resolved, lyric_text, cancel, evidence=evidence_out)
+            if p.engine == "qwen3_asr":
+                return _transcribe_qwen3_asr(p, x, resolved, cancel, evidence=evidence_out)
+            raise ValueError(f"不支持的 ASR 引擎：{p.engine}")
+        except AsrGpuError as exc:
+            if rocm_gpu and not _is_asr_source_failure(exc):
+                with rocm_execution_guard():
+                    if not rocm_process_requires_recovery():
+                        _register_rocm_asr_breaker(torch_mod, exc, device, resolved)
+            if snapshot_pin is not None:
+                _pin_error_snapshot(exc, snapshot_pin.path, pin=snapshot_pin)
+            if rocm_gpu:
+                _evict_failed_rocm_entry(p.engine, p.model_id, resolved)
+                actual_evict = getattr(exc, "actual_device", None)
+                if actual_evict and actual_evict != resolved:
+                    _evict_failed_rocm_entry(p.engine, p.model_id, actual_evict)
+            raise
+        except Exception as exc:
+            if (rocm_gpu and isinstance(exc, (RuntimeError, NotImplementedError))
+                    and not _must_preserve_exception(exc) and not _is_asr_source_failure(exc)):
+                from ..gpu import _detach_ambient_context, _restore_detached_context
+                saved = _detach_ambient_context(exc, ambient_dispatch)
+                try:
+                    recoverable = _rocm_runtime_is_recoverable(exc)
+                finally:
+                    _restore_detached_context(saved)
+                if recoverable:
+                    typed = _asr_gpu_error_from(
+                        exc, "ROCm ASR 在受保护的 GPU 操作中失败",
+                        stage="gpu_forward", requested_device=str(device),
+                        actual_device=str(resolved),
+                    )
+                    with rocm_execution_guard():
+                        if not rocm_process_requires_recovery():
+                            _register_rocm_asr_breaker(torch_mod, typed, device, resolved)
+                    if snapshot_pin is not None:
+                        _pin_error_snapshot(typed, snapshot_pin.path, pin=snapshot_pin)
+                    _evict_failed_rocm_entry(p.engine, p.model_id, resolved)
+                    raise typed from exc
+            raise
+        finally:
+            _ACTIVE_CALL_VERIFIED_SNAPSHOT.reset(verified_token)
+            _ACTIVE_CALL_SNAPSHOT_PIN.reset(call_pin_token)
+
+    try:
+        result_text = _gpu_attempt()
+    except GpuInferenceError as exc:
+        if not worker_child and isinstance(exc, _AsrCpuFallbackError):
+            # Session snapshot preparation already emitted/reported its own
+            # typed failure.  Never re-enter fallback and replace that cause.
+            raise
+        if forward_started and not rocm_gpu:
+            # Preserve CUDA/MPS/native CPU exception semantics.  Their engines
+            # already record their own evidence and never own a ROCm session.
+            raise
+        failure_stage = str(
+            getattr(exc, "stage", None)
+            or ("gpu_forward" if forward_started else "gpu_device_probe")
+        )
+        failure_type = type(exc).__name__
+        if isinstance(exc, AsrGpuError) and snapshot_pin is not None:
+            _pin_error_snapshot(exc, snapshot_pin.path, pin=snapshot_pin)
+        if evidence_out is not None and not forward_started:
+            evidence_out["failure"] = {
+                "type": type(exc).__name__,
+                "stage": getattr(exc, "stage", None),
+                "reason": str(exc),
+                "model_snapshot": getattr(exc, "model_snapshot", None)
+                or (snapshot_pin.path if snapshot_pin is not None else None),
+                "model_snapshot_fingerprint": getattr(exc, "model_snapshot_fingerprint", None)
+                or (snapshot_pin.fingerprint if snapshot_pin is not None else None),
+            }
+            evidence_out["resolved_device"] = resolved
+        rocm_confirmed_failure = (
+            isinstance(exc, GpuDeviceSelectionFailure)
+            or isinstance(exc, AsrGpuError)
+            or (not forward_started and rocm_gpu)
+        )
+        if not worker_child and rocm_confirmed_failure:
+            if not session_prepared:
+                # Typed ROCm auto-probe failures happen before a resolved
+                # device exists, yet are definite proof of a ROCm GPU path.
+                _ensure_process_pin(
+                    failure_stage, failure_type, publish_failure=True,
+                )
+                _prepare_confirmed_rocm_session(failure_stage, failure_type)
+                session_prepared = True
+            rocm_gpu = True
+            # The shared guard has unwound before this CPU worker is prepared
+            # or spawned.  Only GPU operations were serialized.
+            return _run_cpu_fallback(exc, failure_stage)
+        raise
+    else:
+        # Success is returned only after guarded synchronisation, extraction,
+        # decoding, and evidence finalisation have all completed.
+        return result_text
 
 
 def info_hint() -> str:

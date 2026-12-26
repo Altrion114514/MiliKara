@@ -11,6 +11,7 @@ import { Sidebar } from '@/components/shell/Sidebar';
 import { StudioDock } from '@/components/shell/StudioDock';
 import { ErrorBoundary } from '@/components/shell/ErrorBoundary';
 import { Toaster } from '@/components/shell/Toaster';
+import { RuntimeNoticeHost } from '@/components/shell/RuntimeNoticeHost';
 import { Topbar } from '@/components/shell/Topbar';
 import { isShortcutsKey, setShortcutsOpen, ShortcutsDialog } from '@/components/guide/Shortcuts';
 import { TooltipProvider } from '@/components/ui';
@@ -108,6 +109,7 @@ export default function App() {
           <div className="min-h-0 flex-1"><SimpleApp /></div>
         </div>
         <Toaster />
+        <RuntimeNoticeHost />
       </TooltipProvider>
     );
   }
@@ -137,6 +139,7 @@ export default function App() {
       </div>
       <ShortcutsDialog />
       <Toaster />
+      <RuntimeNoticeHost />
     </TooltipProvider>
   );
 }

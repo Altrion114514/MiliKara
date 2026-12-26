@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -346,6 +347,148 @@ def test_waveform_peaks_and_json():
 
 
 # ---------------------------------------------------------------- separation
+_FAKE_SEPARATOR_TORCH = """\
+from types import SimpleNamespace
+
+
+class _Cuda:
+    @staticmethod
+    def is_available():
+        return False
+
+    @staticmethod
+    def set_device(_device):
+        raise AssertionError("synthetic CPU-only separator selected a GPU")
+
+
+class _Mps:
+    @staticmethod
+    def is_available():
+        return False
+
+
+cuda = _Cuda()
+backends = SimpleNamespace(mps=_Mps())
+version = SimpleNamespace(hip=None)
+"""
+
+_FAKE_SEPARATOR_GPU = """\
+def is_rocm(_torch):
+    return False
+
+
+def cuda_device(torch):
+    return "cuda" if torch.cuda.is_available() else None
+
+
+def classify_gpu_failure(_exc):
+    raise AssertionError("a plain separator failure is not a classified ROCm failure")
+"""
+
+_FAKE_SEPARATOR_DOWNLOAD = """\
+def download_file_resumable(*_args, **_kwargs):
+    raise AssertionError("the test already materialised the fake model files")
+"""
+
+
+def _install_fake_separator(tmp_path, monkeypatch, *, presets, body):
+    """Run the production separation child with explicit fake ML dependencies.
+
+    The child still validates its request binding and model snapshot, runs the
+    managed launcher/identity handshake and emits a signed-for-this-attempt
+    result receipt.  Only torch, the ROCm probe and the separator library are
+    replaced in the child's temporary cwd.
+    """
+    import textwrap
+
+    root = tmp_path / "fake-separator-runtime"
+    for directory in (root / "torch", root / "audio_separator",
+                      root / "kara_align" / "audio"):
+        directory.mkdir(parents=True, exist_ok=True)
+    (root / "torch" / "__init__.py").write_text(
+        _FAKE_SEPARATOR_TORCH, encoding="utf-8")
+    (root / "kara_align" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "kara_align" / "gpu.py").write_text(
+        _FAKE_SEPARATOR_GPU, encoding="utf-8")
+    (root / "kara_align" / "audio" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "kara_align" / "audio" / "model_download.py").write_text(
+        _FAKE_SEPARATOR_DOWNLOAD, encoding="utf-8")
+    (root / "audio_separator" / "__init__.py").write_text("", encoding="utf-8")
+    method_body = textwrap.indent(textwrap.dedent(body).strip("\n"), " " * 8)
+    separator_source = (
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "import time\n"
+        "import numpy as np\n"
+        "import soundfile as sf\n\n"
+        "_CLI = (json.load(open(sys.argv[1][1:], encoding='utf-8')) if sys.argv[1].startswith('@') else json.loads(sys.argv[1]))\n\n"
+        "class Separator:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        self.output_dir = kwargs.get('output_dir')\n"
+        "        self.model_file_dir = kwargs.get('model_file_dir')\n"
+        "        self.model_filename = None\n\n"
+        "    def download_model_files(self, model_filename=None):\n"
+        "        return None\n\n"
+        "    def load_model(self, model_filename):\n"
+        "        self.model_filename = model_filename\n\n"
+        "    def separate(self, input_path):\n"
+        "        output_dir = Path(self.output_dir)\n"
+        "        name = Path(input_path).stem\n"
+        f"{method_body}\n"
+    )
+    (root / "audio_separator" / "separator.py").write_text(
+        separator_source, encoding="utf-8")
+
+    model_root = tmp_path / "fake-separator-models"
+    model_root.mkdir(parents=True, exist_ok=True)
+    companions = {
+        "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt": "model_mel_band_roformer_ep_3005_sdr_11.4360.yaml",
+        "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml",
+        "model_bs_roformer_ep_317_sdr_12.9755.ckpt": "model_bs_roformer_ep_317_sdr_12.9755.yaml",
+        "melband_roformer_instvox_duality_v2.ckpt": "config_melbandroformer_instvoc_duality.yaml",
+        "MDX23C-8KFFT-InstVoc_HQ.ckpt": "model_2_stem_full_band_8k.yaml",
+    }
+    checks = {sec: {} for sec in separation._REQUIRED_DOWNLOAD_CHECKS_SECTIONS}
+    mdx_entries: dict = {}
+    import hashlib as _hashlib
+    for preset_name in presets:
+        preset = separation.get_preset(preset_name)
+        for filename in (preset.model_filename, preset.cleanup_model_filename):
+            if not filename:
+                continue
+            path = model_root / filename
+            if path.suffix.lower() in (".yaml", ".yml"):
+                checks["demucs_download_list"][filename] = filename
+                if not path.exists():
+                    path.write_text("shards: ['deadbeef']\n", encoding="utf-8")
+                    (model_root / "deadbeef-001.th").write_bytes(
+                        b"synthetic Demucs shard for " + filename.encode())
+            else:
+                payload = b"synthetic separator weights for " + filename.encode()
+                if not path.exists():
+                    path.write_bytes(payload)
+                if filename in companions:
+                    sec = "mdx23c_download_list" if "MDX23C" in filename else "roformer_download_list"
+                    checks[sec][filename] = {filename: "x", companions[filename]: "y"}
+                    if not (model_root / companions[filename]).exists():
+                        (model_root / companions[filename]).write_text("fake: true\n", encoding="utf-8")
+                elif filename.lower().endswith((".onnx", ".pth")):
+                    checks["mdx_download_list"][filename] = filename
+                    mdx_entries[_hashlib.md5(path.read_bytes()).hexdigest()] = {
+                        "compensate": 1.035, "mdx_dim_f_set": 3072,
+                        "mdx_dim_t_set": 8, "mdx_n_fft_scale_set": 6144,
+                    }
+    (model_root / "download_checks.json").write_text(json.dumps(checks), encoding="utf-8")
+    if mdx_entries:
+        (model_root / "vr_model_data.json").write_text("{}", encoding="utf-8")
+        (model_root / "mdx_model_data.json").write_text(json.dumps(mdx_entries), encoding="utf-8")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(separation, "ensure_available", lambda: "fake-audio-separator")
+    monkeypatch.setattr(separation, "model_dir_for", lambda _name: model_root)
+
+
 def test_separation_missing_package(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "audio_separator", None)
     with pytest.raises(separation.SeparationError, match="audio-separator"):
@@ -386,21 +529,14 @@ def test_separate_merges_multi_stem_outputs(tmp_path, monkeypatch):
     rng = np.random.default_rng(0)
     src = tmp_path / "song.wav"
     sf.write(src, rng.standard_normal((samples, 2)).astype(np.float32) * 0.1, sr)
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
-import json, sys
-from pathlib import Path
-import soundfile as sf
-args = json.loads(sys.argv[1])
-audio, sr = sf.read(args["input"], always_2d=True)
-out = Path(args["out_dir"])
-name = Path(args["input"]).stem
+    _install_fake_separator(tmp_path, monkeypatch, presets=("demucs-htdemucs",), body="""
+audio, sr = sf.read(input_path, always_2d=True)
 files = []
 for stem, gain in (("Vocals", 0.5), ("Drums", 0.1), ("Bass", 0.2), ("Other", 0.3)):
-    p = out / f"{name}_({stem})_htdemucs_ft.wav"
+    p = output_dir / f"{name}_({stem})_htdemucs_ft.wav"
     sf.write(p, audio * gain, sr)
     files.append(str(p))
-print("@@RESULT@@" + json.dumps({"files": files}), flush=True)
+return files
 """)
 
     result = S.separate(src, tmp_path / "separation", "demucs-htdemucs")
@@ -449,20 +585,13 @@ def test_separate_pitch_shift_and_cleanup_two_pass(tmp_path, monkeypatch):
     source = rng.standard_normal((samples, 2)).astype(np.float32) * 0.1
     src = tmp_path / "song.wav"
     sf.write(src, source, sr, subtype="FLOAT")
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
-import json, sys
-from pathlib import Path
-import soundfile as sf
-args = json.loads(sys.argv[1])
-audio, sr = sf.read(args["input"], always_2d=True)
-out = Path(args["out_dir"])
-name = Path(args["input"]).stem
+    _install_fake_separator(tmp_path, monkeypatch, presets=("melband-roformer-hi",), body="""
+audio, sr = sf.read(input_path, always_2d=True)
 cleanup = name == "cleanup_input"
-v, i = out / f"{name}_(Vocals).wav", out / f"{name}_(Instrumental).wav"
+v, i = output_dir / f"{name}_(Vocals).wav", output_dir / f"{name}_(Instrumental).wav"
 sf.write(v, audio * (0.1 if cleanup else 0.5), sr)
 sf.write(i, audio * (0.9 if cleanup else 0.5), sr)
-print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+return [str(v), str(i)]
 """)
 
     result = S.separate(src, tmp_path / "separation", "melband-roformer-hi")
@@ -484,7 +613,6 @@ def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):
     """The child process must get a WAV from our loader, never the source file
     (some FLACs break libsndfile, and the decode must match alignment's)."""
     import json as _json
-    import subprocess as _sp
 
     import soundfile as _sf
 
@@ -492,30 +620,23 @@ def test_separator_reads_our_decoded_wav(tmp_path, monkeypatch):
 
     src = tmp_path / "song.wav"
     _sf.write(src, np.zeros((4410, 2), dtype=np.float32), 44100)
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    seen = {}
-
-    class FakeProc:
-        returncode = 1
-
-        def __init__(self, cmd, **kw):
-            seen["args"] = _json.loads(cmd[-1])
-
-        def poll(self):
-            return 1
-
-        def communicate(self):
-            return "", "boom"
-
-        def kill(self):
-            pass
-
-    monkeypatch.setattr(S.subprocess, "Popen", FakeProc)
+    seen_path = tmp_path / "decoded-child-seen.json"
+    monkeypatch.setenv("ROUND7_CHILD_SEEN", str(seen_path))
+    _install_fake_separator(tmp_path, monkeypatch, presets=("mdx-fast",), body="""
+audio, sr = sf.read(input_path, always_2d=True)
+Path(os.environ["ROUND7_CHILD_SEEN"]).write_text(
+    json.dumps({"input": input_path, "shape": list(audio.shape), "sr": sr}),
+    encoding="utf-8")
+raise RuntimeError("synthetic decoded-input probe failure")
+""")
     with pytest.raises(S.SeparationError):
         S.separate(src, tmp_path / "out", "mdx-fast")
-    assert seen["args"]["input"].endswith("input.wav")
-    data, sr = _sf.read(seen["args"]["input"])
-    assert sr == 44100 and data.shape == (4410, 2)
+    seen = _json.loads(seen_path.read_text(encoding="utf-8"))
+    assert Path(seen["input"]).resolve() == (tmp_path / "out" / "input.wav").resolve()
+    assert Path(seen["input"]).resolve() != src.resolve()
+    # R10 P3-4: failed direct separate() removes its temporary input.wav
+    assert not Path(seen["input"]).exists()
+    assert seen["shape"] == [4410, 2] and seen["sr"] == 44100
 
 
 def test_short_melband_input_is_padded_to_model_window_and_cropped(tmp_path, monkeypatch):
@@ -526,19 +647,13 @@ def test_short_melband_input_is_padded_to_model_window_and_cropped(tmp_path, mon
     sr, samples = 44100, 140238
     src = tmp_path / "short.wav"
     sf.write(src, np.zeros((samples, 2), dtype=np.float32), sr, subtype="FLOAT")
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
-import json, sys
-from pathlib import Path
-import soundfile as sf
-args = json.loads(sys.argv[1])
-audio, sr = sf.read(args["input"], always_2d=True)
+    _install_fake_separator(tmp_path, monkeypatch, presets=("melband-roformer",), body="""
+audio, sr = sf.read(input_path, always_2d=True)
 assert audio.shape == (352800, 2), audio.shape
-out = Path(args["out_dir"])
-v, i = out / "short_(Vocals).wav", out / "short_(Instrumental).wav"
+v, i = output_dir / "input_(Vocals).wav", output_dir / "input_(Instrumental).wav"
 sf.write(v, audio, sr)
 sf.write(i, audio, sr)
-print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
+return [str(v), str(i)]
 """)
 
     result = S.separate(src, tmp_path / "separation", "melband-roformer")
@@ -563,22 +678,14 @@ def test_separator_downmixes_av3a_input_and_reports_conversion(tmp_path, monkeyp
     source[:, 2] = 0.05
     src = tmp_path / "av3a.wav"
     sf.write(src, source, sr)
-    child = """
-import json, sys
-from pathlib import Path
-import numpy as np
-import soundfile as sf
-args = json.loads(sys.argv[1])
-audio, sr = sf.read(args["input"], always_2d=True)
+    _install_fake_separator(tmp_path, monkeypatch, presets=("melband-roformer",), body="""
+audio, sr = sf.read(input_path, always_2d=True)
 assert audio.shape[1] == 2, audio.shape
-out = Path(args["out_dir"])
-v, i = out / "song_(Vocals).wav", out / "song_(Instrumental).wav"
+v, i = output_dir / "input_(Vocals).wav", output_dir / "input_(Instrumental).wav"
 sf.write(v, audio * 0.5, sr)
 sf.write(i, audio * 0.5, sr)
-print("@@RESULT@@" + json.dumps({"files": [str(v), str(i)]}), flush=True)
-"""
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", child)
+return [str(v), str(i)]
+""")
 
     result = S.separate(src, tmp_path / "separation", "melband-roformer")
 
@@ -598,15 +705,19 @@ def test_separator_pipes_are_drained_and_progress_parsed(tmp_path, monkeypatch):
 
     src = tmp_path / "song.wav"
     _sf.write(src, np.zeros((4410, 2), dtype=np.float32), 44100)
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
-    # a fake child: 400 KB of tqdm-like stderr, then an error exit
-    fake = ("import sys\nfor i in range(101):\n    sys.stderr.write(f'\\r{i:3d}%|' + '#' * 4000 + '|')\n"
-            "sys.stderr.flush()\nsys.exit(3)\n")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", fake)
+    # 400 KB of tqdm-like stderr, then an error exit: the managed child must
+    # neither block nor lose its parsed progress before reporting the failure.
+    _install_fake_separator(tmp_path, monkeypatch, presets=("mdx-fast",), body="""
+for i in range(101):
+    sys.stderr.write(f"\\r{i:3d}%|" + "#" * 4000 + "|")
+    sys.stderr.flush()
+raise SystemExit(3)
+""")
     seen = []
-    with pytest.raises(S.SeparationError):
+    with pytest.raises(S.SeparationError, match="退出码 3"):
         S.separate(src, tmp_path / "out", "mdx-fast", progress=lambda f, m: seen.append((f, m)), stall_s=60)
-    assert any("%" in m for _, m in seen) or seen  # progress reported, no deadlock
+    assert any("人声分离中 " in m and m.endswith("%") for _, m in seen)
+    assert (tmp_path / "out" / ".separation-attempts").is_dir()
 
 
 def test_separation_is_stopped_only_when_it_makes_no_progress(tmp_path, monkeypatch):
@@ -619,17 +730,22 @@ def test_separation_is_stopped_only_when_it_makes_no_progress(tmp_path, monkeypa
 
     src = tmp_path / "song.wav"
     _sf.write(src, np.zeros((4410, 2), dtype=np.float32), 44100)
-    monkeypatch.setattr(S, "ensure_available", lambda: "test")
     # slow but going: a progress line every 0.2 s for 2 s, far longer than the 0.8 s allowed without one
-    slow = ("import sys, time\nfor i in range(10):\n    sys.stderr.write(f'\\r{i * 10:3d}%|#|'); sys.stderr.flush()\n"
-            "    time.sleep(0.2)\nsys.exit(3)\n")
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", slow)
+    _install_fake_separator(tmp_path, monkeypatch, presets=("mdx-fast",), body="""
+for i in range(10):
+    sys.stderr.write(f"\\r{i * 10:3d}%|#|")
+    sys.stderr.flush()
+    time.sleep(0.2)
+raise SystemExit(3)
+""")
     t0 = time.monotonic()
     with pytest.raises(S.SeparationError, match="退出码 3"):  # ran to its end
         S.separate(src, tmp_path / "out", "mdx-fast", stall_s=0.8)
     assert time.monotonic() - t0 >= 1.8
     # stuck: nothing written at all
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", "import time\ntime.sleep(30)\n")
+    _install_fake_separator(tmp_path, monkeypatch, presets=("mdx-fast",), body="""
+time.sleep(30)
+""")
     t0 = time.monotonic()
     with pytest.raises(S.SeparationError, match="没有任何进展"):
         S.separate(src, tmp_path / "out2", "mdx-fast", stall_s=0.8)

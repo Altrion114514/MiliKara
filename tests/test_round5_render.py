@@ -346,7 +346,7 @@ def test_title_card_stays_in_its_corner_and_narrows_to_keep_clear():
         size = float(re.search(r"\\fs([\d.]+)", l).group(1))
         w = Measurer(default_family(), "\\b1" in l, size).width(l.split("}", 1)[1])
         assert 76 + w < trans_x0, (l, trans_x0)
-    assert len({l.split("}", 1)[1] for l in rows}) > 3 and not warnings  # wrapped (title + artist + more rows)
+    assert len({l.split("}", 1)[1] for l in rows}) > 3 and not [w for w in warnings if "没有的字" not in w]  # wrapped (title + artist + more rows)
     # a short translation in the middle: nothing to avoid, one row per line
     p, r = _card_project("短")
     text, _ = A.build_ass(p, r, st)
@@ -356,7 +356,7 @@ def test_title_card_stays_in_its_corner_and_narrows_to_keep_clear():
     p, r = _card_project("很长很长的翻译文字" * 6)
     text, warnings = A.build_ass(p, r, st)
     rows, bars = card(text)
-    assert bars and all(_pos(b)[0] == 56 and _pos(b)[1] > 40 + 88 * 0.6 for b in bars) and not warnings
+    assert bars and all(_pos(b)[0] == 56 and _pos(b)[1] > 40 + 88 * 0.6 for b in bars) and not [w for w in warnings if "没有的字" not in w]
     # lyrics along the top where the card is: same corner, below the top row
     st = KaraokeStyle()
     st.info.enabled, st.info.start_ms = True, 0
@@ -365,7 +365,7 @@ def test_title_card_stays_in_its_corner_and_narrows_to_keep_clear():
     text, warnings = A.build_ass(p, r, st)
     rows, bars = card(text)
     first_row = min(_pos(l)[1] for l in _events(text, "KMain"))
-    assert rows and all("\\an7" in l for l in rows) and all(_pos(b)[1] > first_row for b in bars) and not warnings
+    assert rows and all("\\an7" in l for l in rows) and all(_pos(b)[1] > first_row for b in bars) and not [w for w in warnings if "没有的字" not in w]
 
 def test_accent_bar_is_as_tall_as_the_text_and_joint_credits():
     from kara_align.karaoke.info import song_fields

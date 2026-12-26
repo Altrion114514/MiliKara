@@ -585,18 +585,48 @@ export const TooltipProvider = RTooltip.Provider;
 
 // ------------------------------------------------------------------ Dialog
 
-export function Dialog({ open, onOpenChange, title, description, children, footer, wide }: {
+export function Dialog({
+  open, onOpenChange, title, description, children, footer, wide,
+  role = 'dialog', layer = 'normal', dismissOnOutsideClick = true, closeLabel = '关闭', initialFocusRef,
+}: {
   open: boolean; onOpenChange: (v: boolean) => void; title: ReactNode; description?: ReactNode;
   children?: ReactNode; footer?: ReactNode; wide?: boolean;
+  /** `alertdialog` is reserved for urgent, non-dismissible-by-outside-click reminders. */
+  role?: 'dialog' | 'alertdialog';
+  /** Alert layer sits above ordinary dialogs and transient toasts. */
+  layer?: 'normal' | 'alert';
+  /** Explicit acknowledgement buttons remain available when this is false. */
+  dismissOnOutsideClick?: boolean;
+  closeLabel?: string;
+  initialFocusRef?: { readonly current: HTMLElement | null };
 }) {
+  const alertLayer = layer === 'alert';
   return (
     <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
-        <RDialog.Overlay className="fixed inset-0 z-40 animate-in bg-black/40 backdrop-blur-[2px]" />
-        <RDialog.Content
+        <RDialog.Overlay
+          onMouseDown={dismissOnOutsideClick ? undefined : (event) => event.preventDefault()}
           className={cn(
-            'fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-hidden',
+            'fixed inset-0 animate-in',
+            alertLayer ? 'z-[70] bg-black/60 backdrop-blur-sm' : 'z-40 bg-black/40 backdrop-blur-[2px]',
+          )}
+        />
+        <RDialog.Content
+          role={role}
+          aria-modal="true"
+          onPointerDownOutside={dismissOnOutsideClick ? undefined : (event) => event.preventDefault()}
+          onInteractOutside={dismissOnOutsideClick ? undefined : (event) => event.preventDefault()}
+          onOpenAutoFocus={initialFocusRef ? (event) => {
+            const target = initialFocusRef.current;
+            if (target) {
+              event.preventDefault();
+              target.focus();
+            }
+          } : undefined}
+          className={cn(
+            'fixed top-1/2 left-1/2 max-h-[85vh] w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-hidden',
             'flex flex-col animate-slide-up rounded-2xl border border-line bg-surface shadow-[var(--shadow-pop)]',
+            alertLayer ? 'z-[80]' : 'z-50',
             wide ? 'max-w-3xl' : 'max-w-lg',
           )}
         >
@@ -606,7 +636,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
               {description && <RDialog.Description className="mt-1 text-[13px] text-muted">{description}</RDialog.Description>}
             </div>
             <RDialog.Close asChild>
-              <button className="focus-ring rounded-md p-1 text-muted hover:bg-surface-2 hover:text-fg" aria-label="关闭"><X className="size-4" /></button>
+              <button type="button" className="focus-ring rounded-md p-1 text-muted hover:bg-surface-2 hover:text-fg" aria-label={closeLabel}><X className="size-4" aria-hidden="true" /></button>
             </RDialog.Close>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>

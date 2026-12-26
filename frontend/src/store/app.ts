@@ -5,6 +5,7 @@ import { useMemo } from 'react';
 import { create } from 'zustand';
 import { api, ApiError, readableError, setDesktopMode } from '@/lib/api';
 import { errorHint } from '@/lib/errorHints';
+import { ingestRuntimeNotices, interruptRuntimeNoticesForOwner } from '@/lib/runtimeNotices';
 import type { AlignmentResult, Info, Job, ManualEdit, ProjectListItem, ProjectView } from '@/lib/types';
 import type { LineSingers } from '@/lib/singers';
 
@@ -349,52 +350,198 @@ function remember(j: Job) {
   set((s) => ({ jobHistory: { ...s.jobHistory, [j.id]: j } }));
 }
 
-export function trackJob(job: Job, opts: {
+type TrackJobOptions = {
   label: string; onDone?: (j: Job) => void | Promise<void>;
   /** toast text on success (default “<label>完成”) */
   doneText?: string;
-}) {
-  const first = clean(job, opts.label);
-  set((s) => ({ jobs: { ...s.jobs, [job.id]: first }, jobHistory: { ...s.jobHistory, [job.id]: first } }));
-  const tick = async () => {
-    let j: Job;
-    try {
-      j = await api.get<Job>(`/api/jobs/${job.id}`);
-    } catch (e) {
-      if (!(e instanceof ApiError && e.status === 404)) {  // server unreachable for a moment: keep trying
-        setTimeout(tick, 1500);
-        return;
-      }
-      // jobs live in the server's memory: after a restart this one is gone
-      j = { ...job, status: 'failed', error: '本地服务已重启，这个操作被中断了，请重新开始', message: '' };
-    }
-    j = clean(j, opts.label);
-    set((s) => ({ jobs: { ...s.jobs, [j.id]: j }, jobHistory: { ...s.jobHistory, [j.id]: j } }));
-    if (TERMINAL.has(j.status)) {
-      const where = j.project_id && !isOpenProject(j.project_id) ? projectName(j.project_id) : null;
-      const suffix = where ? `（${where}）` : '';
-      if (j.status === 'succeeded') toast('ok', `${opts.doneText ?? `${opts.label}完成`}${suffix}`);
-      else if (j.status === 'failed') {
-        const hint = errorHint(j.error);
-        toast('error', `${opts.label}失败${suffix}`, `${j.error || j.message}${hint ? `\n${hint}` : ''}`);
-      }
-      else toast('info', `${opts.label}已取消${suffix}`);
-      try {
-        await opts.onDone?.(j);
-      } catch (e: any) {
+};
+
+interface TrackedJob {
+  timer: ReturnType<typeof setTimeout> | null;
+  opts: TrackJobOptions;
+  /** bumps when a direct snapshot supersedes a GET that is already in flight */
+  revision: number;
+  done: boolean;
+  job: Job;
+}
+
+/** The one live poller per job, independent of whichever component submitted it. */
+const trackedJobs = new Map<string, TrackedJob>();
+
+function announceTerminal(j: Job, opts: TrackJobOptions) {
+  const where = j.project_id && !isOpenProject(j.project_id) ? projectName(j.project_id) : null;
+  const suffix = where ? `（${where}）` : '';
+  if (j.status === 'succeeded') toast('ok', `${opts.doneText ?? `${opts.label}完成`}${suffix}`);
+  else if (j.status === 'failed') {
+    const hint = errorHint(j.error);
+    toast('error', `${opts.label}失败${suffix}`, `${j.error || j.message}${hint ? `\n${hint}` : ''}`);
+  }
+  else toast('info', `${opts.label}已取消${suffix}`);
+}
+
+function finishTrackedJob(entry: TrackedJob, j: Job, notifyTerminal = true) {
+  if (entry.done) return;
+  entry.done = true;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (trackedJobs.get(j.id) === entry) trackedJobs.delete(j.id);
+  entry.job = j;
+  set((s) => ({ jobs: { ...s.jobs, [j.id]: j }, jobHistory: { ...s.jobHistory, [j.id]: j } }));
+  if (notifyTerminal) announceTerminal(j, entry.opts);
+
+  const cleanup = () => setTimeout(() => set((s) => {
+    // A late cleanup from an earlier job must not remove a newer entry with the same id.
+    if (s.jobs[j.id] !== j) return {};
+    const jobs = { ...s.jobs };
+    delete jobs[j.id];
+    return { jobs };
+  }), j.status === 'failed' ? 30000 : 6000);
+  try {
+    const pending = entry.opts.onDone?.(j);
+    if (pending) {
+      void Promise.resolve(pending).then(cleanup, (e: any) => {
         toast('error', '更新失败', readableError(e?.message));
-      }
-      setTimeout(() => set((s) => {
-        const jobs = { ...s.jobs };
-        delete jobs[j.id];
-        return { jobs };
-      }), j.status === 'failed' ? 30000 : 6000);
+        cleanup();
+      });
+    } else cleanup();
+  } catch (e: any) {
+    toast('error', '更新失败', readableError(e?.message));
+    cleanup();
+  }
+}
+
+function scheduleTrackedTick(entry: TrackedJob, delay: number) {
+  if (entry.done) return;
+  if (entry.timer !== null) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void pollTrackedJob(entry);
+  }, delay);
+}
+
+function retireTrackedJob(entry: TrackedJob) {
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  entry.done = true;
+  if (trackedJobs.get(entry.job.id) === entry) trackedJobs.delete(entry.job.id);
+}
+
+/**
+ * True when the subscription no longer owns a job in the live store (finished,
+ * replaced, or the store was reset by its owner). An orphaned timer is retired
+ * so it can never write an old snapshot into a newly opened/reset workspace.
+ */
+function abandonIfOrphaned(entry: TrackedJob): boolean {
+  if (entry.done || trackedJobs.get(entry.job.id) !== entry) return true;
+  if (!get().jobs[entry.job.id]) {
+    retireTrackedJob(entry);
+    return true;
+  }
+  return false;
+}
+
+async function pollTrackedJob(entry: TrackedJob) {
+  const id = entry.job.id;
+  if (abandonIfOrphaned(entry)) return;
+  const revision = entry.revision;
+  let j: Job;
+  let fromServer = true;
+  try {
+    j = await api.get<Job>(`/api/jobs/${id}`);
+  } catch (e) {
+    if (abandonIfOrphaned(entry)) return;
+    if (entry.revision !== revision) {
+      // A direct snapshot (for example a cancellation answer) is newer than this failed GET.
+      scheduleTrackedTick(entry, 500);
       return;
     }
-    setTimeout(tick, 500);
-  };
-  setTimeout(tick, 300);
+    if (!(e instanceof ApiError && e.status === 404)) {  // server unreachable for a moment: keep trying
+      scheduleTrackedTick(entry, 1500);
+      return;
+    }
+    // jobs live in the server's memory: after a restart this one is gone
+    fromServer = false;
+    j = { ...entry.job, status: 'failed', error: '本地服务已重启，这个操作被中断了，请重新开始', message: '' };
+  }
+  if (abandonIfOrphaned(entry)) return;
+  if (entry.revision !== revision) {
+    // A stale running answer must not undo a newer cancellation/finished snapshot.
+    scheduleTrackedTick(entry, 500);
+    return;
+  }
+  j = clean(j, entry.opts.label);
+  // A synthetic 404 snapshot is only a local explanation; never turn it into a backend notice.
+  // Its already-open reminders must still stop promising CPU work: settle only
+  // this owner's local lifecycle as interrupted, without touching backend state.
+  if (fromServer) ingestRuntimeNotices('job', j.id, j.notices, j.status);
+  else interruptRuntimeNoticesForOwner('job', j.id);
+  entry.job = j;
+  if (TERMINAL.has(j.status)) {
+    finishTrackedJob(entry, j);
+    return;
+  }
+  set((s) => ({ jobs: { ...s.jobs, [j.id]: j }, jobHistory: { ...s.jobHistory, [j.id]: j } }));
+  scheduleTrackedTick(entry, 500);
+}
+
+/**
+ * Follow a job until it is terminal, even after the submitting dialog/page unmounts.
+ * A second call for the same live job joins the existing poller instead of adding
+ * another timer, callback or completion toast. Terminal history is likewise final.
+ */
+export function trackJob(job: Job, opts: TrackJobOptions) {
+  const active = trackedJobs.get(job.id);
+  if (active && !abandonIfOrphaned(active)) {
+    // A duplicate caller may bring terminal evidence; let the original subscription converge once.
+    if (TERMINAL.has(job.status)) observeJobSnapshot(job);
+    return job;
+  }
+  const seen = get().jobHistory[job.id] ?? get().jobs[job.id];
+  if (seen && TERMINAL.has(seen.status)) return job;
+
+  const first = clean(job, opts.label);
+  ingestRuntimeNotices('job', first.id, first.notices, first.status);
+  const entry: TrackedJob = { timer: null, opts, revision: 0, done: false, job: first };
+  trackedJobs.set(first.id, entry);
+  if (TERMINAL.has(first.status)) {
+    finishTrackedJob(entry, first);
+    return job;
+  }
+  set((s) => ({ jobs: { ...s.jobs, [job.id]: first }, jobHistory: { ...s.jobHistory, [job.id]: first } }));
+  scheduleTrackedTick(entry, 300);
   return job;
+}
+
+/**
+ * Feed an authoritative snapshot obtained outside the poller (cancel response or
+ * a direct inspection) into the same job state. A terminal answer stops the timer
+ * and invokes the original completion callback once; notifyTerminal=false is for
+ * callers that already handle an orderly cancellation/settlement in their own UI.
+ */
+export function observeJobSnapshot(raw: Job, options: { notifyTerminal?: boolean } = {}): Job {
+  const previous = get().jobs[raw.id] ?? get().jobHistory[raw.id];
+  // A terminal answer is final for this job. Late running polls, a duplicate
+  // completion, or a conflicting cancel answer must not reopen or replace it.
+  if (previous && TERMINAL.has(previous.status)) return previous;
+  const j = clean(raw, previous?.label);
+  ingestRuntimeNotices('job', j.id, j.notices, j.status);
+  let entry = trackedJobs.get(j.id);
+  if (entry && abandonIfOrphaned(entry)) entry = undefined;
+  if (TERMINAL.has(j.status)) {
+    if (entry && !entry.done) finishTrackedJob(entry, j, options.notifyTerminal !== false);
+    else set((s) => ({ jobs: { ...s.jobs, [j.id]: j }, jobHistory: { ...s.jobHistory, [j.id]: j } }));
+    return j;
+  }
+  if (entry && !entry.done) {
+    entry.revision += 1;
+    entry.job = j;
+  }
+  set((s) => ({ jobs: { ...s.jobs, [j.id]: j }, jobHistory: { ...s.jobHistory, [j.id]: j } }));
+  return j;
 }
 
 export function projectName(pid: string | null | undefined): string | null {
@@ -425,9 +572,11 @@ export async function resumeJobs(pid: string) {
   }
   if (!Array.isArray(jobs)) return;
   for (const raw of jobs) {
+    ingestRuntimeNotices('job', raw.id, raw.notices, raw.status);
     const j = clean(raw, JOB_LABELS[raw.kind] ?? raw.kind);
     if (TERMINAL.has(j.status)) {
-      remember(j);
+      if (trackedJobs.has(j.id)) observeJobSnapshot(raw);
+      else remember(j);
       continue;
     }
     if (get().jobs[j.id]) continue;
@@ -435,9 +584,8 @@ export async function resumeJobs(pid: string) {
   }
 }
 
-export async function cancelJob(id: string) {
-  const j = clean(await api.post<Job>(`/api/jobs/${id}/cancel`), get().jobs[id]?.label ?? get().jobHistory[id]?.label);
-  set((s) => ({ jobs: { ...s.jobs, [id]: j }, jobHistory: { ...s.jobHistory, [id]: j } }));
+export async function cancelJob(id: string): Promise<Job> {
+  return observeJobSnapshot(await api.post<Job>(`/api/jobs/${id}/cancel`));
 }
 
 function latest(s: State, kind: string): Job | null {

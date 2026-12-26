@@ -16,6 +16,13 @@ from typing import Any, Callable, Literal, Optional
 
 from ..interfaces import CancelToken, Cancelled
 from ..models import new_id, utcnow
+from ..runtime_notices import (
+    merge_notice,
+    notice_scope,
+    notice_snapshot_revision,
+    notifications_array,
+    settle_open_notices,
+)
 
 FINISHED_JOB_TTL_S = 3600.0  # finished jobs are forgotten after this
 
@@ -64,17 +71,23 @@ class Job:
     cancel_token: CancelToken = field(default_factory=CancelToken, repr=False)
     finished_at: Optional[float] = field(default=None, repr=False)  # monotonic time, for pruning
     meta: Optional[dict[str, Any]] = None
+    notices: list[dict[str, Any]] = field(default_factory=list)
+    _notices_lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:
-        msg = "正在取消…" if self.status == "running" and self.cancel_token.cancelled else self.message
-        out = {
-            "id": self.id, "kind": self.kind, "project_id": self.project_id, "status": self.status,
-            "progress": round(self.progress, 4), "message": msg, "error": self.error,
-            "created": self.created, "finished": self.finished,
-            "output": self.output if isinstance(self.output, (dict, str, int, float, type(None))) else None,
-        }
-        if self.meta is not None:
-            out["meta"] = self.meta
+        with self._notices_lock:
+            msg = "正在取消…" if self.status == "running" and self.cancel_token.cancelled else self.message
+            notices = notifications_array(self.notices, owner_kind="job", owner_id=self.id)
+            out = {
+                "id": self.id, "kind": self.kind, "project_id": self.project_id, "status": self.status,
+                "progress": round(self.progress, 4), "message": msg, "error": self.error,
+                "created": self.created, "finished": self.finished,
+                "output": self.output if isinstance(self.output, (dict, str, int, float, type(None))) else None,
+                "notices": notices,
+                "notices_revision": max(notice_snapshot_revision(notices), 0),
+            }
+            if self.meta is not None:
+                out["meta"] = self.meta
         return out
 
 
@@ -107,59 +120,107 @@ class JobManager:
                heavy: bool = True, on_success: Optional[Callable[[Job, Any], Any]] = None,
                meta: Optional[dict[str, Any]] = None) -> Job:
         job = Job(id=new_id("job"), kind=kind, project_id=project_id, meta=meta)
+
+        def notice_sink(payload: dict[str, Any]) -> Any:
+            with job._notices_lock:
+                job.notices = merge_notice(
+                    job.notices, payload, owner_kind="job", owner_id=job.id,
+                )
+                nid = payload.get("id")
+                canonical = next((n for n in job.notices if n.get("id") == nid), None)
+                if canonical is not None:
+                    return canonical
+                return payload
+
         with self._lock:
             self._prune()
             self._jobs[job.id] = job
 
         def run() -> None:
-            with self._lock:
-                if job.status != "queued":
-                    return
-                if job.cancel_token.cancelled:
-                    self._finish_locked(job, "cancelled", message="已取消")
-                    return
-                job.status = "running"
-            _console(job, f"开始 {job.id}")
-            try:
-                if heavy:
-                    def wait(msg: str) -> None:
-                        if job.cancel_token.cancelled:
-                            return
-                        if msg != job.message:
-                            job.message = msg
-                            _console(job, msg)
-                    out = run_heavy(lambda: fn(job), wait, job.cancel_token, holder=f"详细模式的{_KIND.get(kind, kind)}")
-                else:
-                    out = fn(job)
-                job.cancel_token.check()
-                if on_success is not None:
-                    out = on_success(job, out)
-                job.output = out
-                self._finish(job, "succeeded", message="完成")
-            except Cancelled:
-                self._finish(job, "cancelled", message="已取消")
-            except Exception as e:  # report the real failure reason
-                job.error = f"{type(e).__name__}: {e}"
-                job.detail = traceback.format_exc(limit=8)
-                from ..diagnostics import failure
+            with notice_scope(notice_sink, owner_kind="job", owner_id=job.id):
+                with self._lock:
+                    if job.status != "queued":
+                        return
+                    if job.cancel_token.cancelled:
+                        self._finish_locked(job, "cancelled", message="已取消")
+                        return
+                    job.status = "running"
+                _console(job, f"开始 {job.id}")
+                try:
+                    if heavy:
+                        def wait(msg: str) -> None:
+                            if job.cancel_token.cancelled:
+                                return
+                            if msg != job.message:
+                                job.message = msg
+                                _console(job, msg)
+                        out = run_heavy(lambda: fn(job), wait, job.cancel_token, holder=f"详细模式的{_KIND.get(kind, kind)}")
+                    else:
+                        out = fn(job)
+                    job.cancel_token.check()
+                    if on_success is not None:
+                        out = on_success(job, out)
+                    job.output = out
+                    self._finish(job, "succeeded", message="完成")
+                except Cancelled:
+                    self._finish(job, "cancelled", message="已取消")
+                except Exception as e:  # report the real failure reason
+                    job.error = f"{type(e).__name__}: {e}"
+                    job.detail = traceback.format_exc(limit=8)
+                    from ..diagnostics import failure
 
-                failure(f"操作 {job.kind} {job.id}", job.error, job.detail)
-                self._finish(job, "failed", message="失败")
+                    failure(f"操作 {job.kind} {job.id}", job.error, job.detail)
+                    self._finish(job, "failed", message="失败")
 
         (self._heavy if heavy else self._light).submit(run)
         return job
 
     def _finish_locked(self, job: Job, status: JobStatus, message: str) -> bool:
-        if job.status in ("succeeded", "failed", "cancelled"):
-            return False
-        was_running = job.status == "running"
-        job.status = status
-        job.message = message
-        job.finished = utcnow()
-        job.finished_at = time.monotonic()
-        if status == "succeeded":
-            job.progress = 1.0
-        return was_running
+        with job._notices_lock:
+            if job.status in ("succeeded", "failed", "cancelled"):
+                return False
+            was_running = job.status == "running"
+            self._settle_notices_locked(job, status)
+            job.status = status
+            job.message = message
+            job.finished = utcnow()
+            job.finished_at = time.monotonic()
+            if status == "succeeded":
+                job.progress = 1.0
+            return was_running
+
+    @staticmethod
+    def _settle_notices_locked(job: Job, status: JobStatus) -> None:
+        """Close attempts when the job ends without claiming success.
+
+        Jobs live only for this server process (``FINISHED_JOB_TTL_S``), so
+        this closes in-memory notices; unlike PipelineTask notices they are
+        not written to tasks.json.  A backend that completed a fallback must
+        publish its own terminal ``resolved`` notice before the job returns.
+        """
+        if status == "cancelled":
+            state = "cancelled"
+            terminal_reason = "job_cancelled"
+            text = "作业已取消，未完成当前运行时步骤"
+        elif status == "failed":
+            state = "failed"
+            terminal_reason = "job_failed"
+            text = "作业失败，未完成当前运行时步骤"
+        else:
+            # An owner returning successfully does not prove that an open
+            # runtime fallback succeeded.  Never synthesize a resolved notice.
+            state = "failed"
+            terminal_reason = "job_completed_unconfirmed"
+            text = "作业已结束，但未收到该运行时步骤的完成确认"
+        with job._notices_lock:
+            job.notices = settle_open_notices(
+                job.notices,
+                state=state,
+                message=text,
+                terminal_reason=terminal_reason,
+                owner_kind="job",
+                owner_id=job.id,
+            )
 
     def _finish(self, job: Job, status: JobStatus, message: str) -> None:
         with self._lock:

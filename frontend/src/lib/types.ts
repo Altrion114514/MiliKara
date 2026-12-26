@@ -498,6 +498,41 @@ export interface StorageInfo {
   freed?: number;
 }
 
+/**
+ * Lifecycle reported by the backend for a structured runtime notice.
+ * The generic backend protocol uses pending/active/resolved/dismissed/superseded;
+ * the remaining values are retained for older snapshots and richer terminal updates.
+ */
+export type RuntimeNoticeState =
+  | 'pending'
+  | 'active'
+  | 'fallback'
+  | 'running'
+  | 'resolved'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'dismissed'
+  | 'superseded';
+
+/**
+ * A backend-authored notice attached to a job/task snapshot.  The frontend
+ * never derives these from error strings: only structured entries drive the
+ * global runtime-notice reminder.
+ */
+export interface RuntimeNotice {
+  id: string;
+  kind: 'rocm_cpu_fallback' | (string & {});
+  stage: 'gpu_load' | 'gpu_forward' | (string & {});
+  reason: string;
+  message: string;
+  state: RuntimeNoticeState;
+  terminal_reason?: string;
+  meta?: Record<string, unknown>;
+  created_at?: number | string;
+  updated_at?: number | string;
+}
+
 export interface Job {
   id: string;
   kind: string;
@@ -511,6 +546,8 @@ export interface Job {
   output: any;
   meta?: Record<string, any> | null;
   label?: string;
+  /** Optional for compatibility with older local services. */
+  notices?: RuntimeNotice[];
 }
 
 export type AsrDownloadSource = 'auto' | 'hf-mirror' | 'huggingface' | 'custom';
@@ -751,6 +788,8 @@ export interface PipelineTask {
   lyrics_kind: 'link' | 'text'; lyrics_input: string; status: TaskStatus; project_id: string | null;
   stages: PipelineStage[]; progress: number; message: string; error: string | null; detail: string | null;
   warnings: string[];
+  /** Optional for compatibility with older local services. */
+  notices?: RuntimeNotice[];
   /** video: the first one (all a task made before several versions); videos: one per sound;
    *  audio: 只分离人声模式、输入没有视频时的伴奏音频 */
   outputs: { video?: { filename: string; url: string; label?: string }; videos?: BurnedVideo[]; audio?: { filename: string; url: string; label?: string } };

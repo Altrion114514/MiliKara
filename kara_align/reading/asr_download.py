@@ -41,17 +41,27 @@ def _emit(event: str, **payload) -> None:
 
 def _dereference_symlinks(repo_cache: Path) -> None:
     """Replace snapshot symlinks with real files (needed on Windows without symlink privileges)."""
+    from ..project import store
+
+    store.assert_not_bundled_write_target(repo_cache, what="ASR 模型缓存目录")
     for p in sorted(repo_cache.rglob("*")):
         if p.is_symlink():
+            store.assert_not_bundled_write_target(p, what="ASR 模型快照文件")
             target = p.resolve(strict=True)
             p.unlink()
             shutil.copy2(target, p)
-    shutil.rmtree(repo_cache / "blobs", ignore_errors=True)
+    blobs = repo_cache / "blobs"
+    if blobs.exists():
+        store.assert_not_bundled_write_target(blobs, what="ASR 模型 blobs 目录")
+        shutil.rmtree(blobs, ignore_errors=True)
 
 
 def _prewarm_symlink_support(repo_cache: Path) -> None:
     """Populate huggingface_hub's per-directory symlink check on the main thread
     before snapshot_download spawns parallel worker threads (avoids Windows WinError 1314 race)."""
+    from ..project import store
+
+    store.assert_not_bundled_write_target(repo_cache, what="ASR/对齐模型预热目录")
     try:
         from huggingface_hub import file_download
 
@@ -72,14 +82,18 @@ def download_model(
     custom_endpoint: str = "",
     probe_timeout: float = 4.5,
 ) -> Path:
+    from ..project import store
+
     saved_env = {k: os.environ.get(k) for k in _SAVED_ENV_KEYS}
     try:
         os.environ.pop("HF_HUB_OFFLINE", None)
         os.environ.pop("TRANSFORMERS_OFFLINE", None)
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        store.assert_not_bundled_write_target(cache_dir, what="ASR 模型下载目录")
         repo_cache = cache_dir / ("models--" + model_id.replace("/", "--"))
+        store.assert_not_bundled_write_target(repo_cache, what="ASR 模型仓库目录")
+        cache_dir.mkdir(parents=True, exist_ok=True)
         had_repo_cache = repo_cache.exists()
         _emit("start", model_id=model_id, cache_dir=str(cache_dir), source=source)
         _emit(

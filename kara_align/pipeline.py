@@ -36,7 +36,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from . import audio_versions
 from . import service as S
@@ -46,6 +46,14 @@ from .interfaces import CancelToken, Cancelled
 from .models import KaraokeStyle, _Base, new_id, utcnow
 from .project.jobs import run_heavy
 from .project.store import atomic_write_text, timestamped
+from .runtime_notices import (
+    DEFAULT_NOTICE_LIMIT,
+    merge_notice,
+    notice_scope,
+    notice_snapshot_revision,
+    notifications_array,
+    settle_open_notices,
+)
 
 try:  # an exclusive lock on the queue's folder: flock on POSIX, msvcrt.locking on Windows
     import fcntl
@@ -176,6 +184,11 @@ class PipelineTask(_Base):
     error: Optional[str] = None
     detail: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
+    # runtime notices (ROCm fallback, pending/active steps …): persisted with the task and kept
+    # across failures/retries until the task itself is removed; unfinished attempts are closed
+    # when their worker scope ends or when the queue recovers after a restart
+    notices: list[dict[str, Any]] = Field(default_factory=list)
+    notices_revision: int = 0  # highest notice sequence persisted for this task
     outputs: dict[str, Any] = Field(default_factory=dict)
     # LRC offset to confirm: the suggestion shown to the user (see stage_calibrate)
     calibration: Optional[dict[str, Any]] = None
@@ -196,8 +209,38 @@ class PipelineTask(_Base):
     project_deleted: bool = False  # the project was deleted in the detailed mode
     name_auto: bool = False  # the name is the media file's (nobody gave one)
 
+    @field_validator("notices", mode="before")
+    @classmethod
+    def _valid_notices(cls, value: Any) -> list[dict[str, Any]]:
+        return notifications_array(value, limit=DEFAULT_NOTICE_LIMIT)
+
+    @model_validator(mode="after")
+    def _normalise_notices(self) -> "PipelineTask":
+        self.notices = notifications_array(
+            self.notices,
+            limit=DEFAULT_NOTICE_LIMIT,
+            owner_kind="task",
+            owner_id=self.id,
+        )
+        self.notices_revision = notice_snapshot_revision(self.notices)
+        return self
+
     def stage(self, key: str) -> Stage:
         return next(s for s in self.stages if s.key == key)
+
+    def to_dict(self, *, exclude: Optional[set[str]] = None) -> dict[str, Any]:
+        """JSON payload for storage, APIs and diagnostics; notices are a detached snapshot."""
+        excluded = {"notices"} | (set(exclude) if exclude else set())
+        out = self.model_dump(mode="json", exclude=excluded)
+        notices = notifications_array(
+            self.notices,
+            limit=DEFAULT_NOTICE_LIMIT,
+            owner_kind="task",
+            owner_id=self.id,
+        )
+        out["notices"] = notices
+        out["notices_revision"] = max(notice_snapshot_revision(notices), int(self.notices_revision or 0))
+        return out
 
 
 def export_url(project_id: str, filename: str) -> str:
@@ -244,7 +287,12 @@ class TaskQueue:
         self._lock_file = self._acquire()
         self.passive = self._lock_file is None
         self._loaded_mtime: Optional[float] = None
+        self._recovery_changed = False
         self.tasks: list[PipelineTask] = self._load()
+        if not self.passive and self._recovery_changed:
+            # Persist interrupted statuses and closed notices immediately: a
+            # second crash must not bring an old pending/active attempt back.
+            self._save()
         from concurrent.futures import ThreadPoolExecutor
 
         self._prep_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kara-prep")
@@ -332,12 +380,90 @@ class TaskQueue:
                 for s in t.stages:
                     if s.status == "running":
                         s.status = "pending"
+                self._recovery_changed = True
+                self._settle_notices_locked(
+                    t, status="interrupted", terminal_reason="service_restarted",
+                    message="应用重启时任务中断，未完成当前运行时步骤",
+                )
             elif t.status == "running":  # was still preparing: simply prepare again
                 t.status = "preparing"
                 for s in t.stages:
                     if s.status == "running":
                         s.status = "pending"
+                self._recovery_changed = True
+                self._settle_notices_locked(
+                    t, status="preparing", terminal_reason="service_restarted",
+                    message="应用重启，上一次运行时步骤未确认完成",
+                )
+            elif t.status == "preparing":
+                # Preparation will restart in a new attempt.  Open notices
+                # from the interrupted attempt must not look active meanwhile.
+                if self._settle_notices_locked(
+                    t, status="preparing", terminal_reason="service_restarted",
+                    message="应用重启，上一次运行时步骤未确认完成",
+                ):
+                    self._recovery_changed = True
+            else:
+                # Also repair legacy/stale snapshots whose task already
+                # stopped (or was waiting) while a notice stayed active.
+                if self._settle_notices_locked(t, status=t.status):
+                    self._recovery_changed = True
         return tasks
+
+    def _settle_notices_locked(
+        self,
+        task: PipelineTask,
+        *,
+        status: str,
+        terminal_reason: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> bool:
+        """Close open notices for an owner state; caller holds ``self._lock``.
+
+        Closing is always a non-success state: a backend's own terminal
+        ``resolved``/``failed``/``cancelled`` notice is left untouched, while
+        an attempt that vanished without confirmation becomes ``failed`` (or
+        ``cancelled`` when its task was cancelled).  Root ``reason`` and
+        ``stage`` are preserved by :func:`settle_open_notices`.
+        """
+        if status == "cancelled":
+            state = "cancelled"
+            default_reason = "task_cancelled"
+            default_message = "任务已取消，未完成当前运行时步骤"
+        elif status == "interrupted":
+            state = "failed"
+            default_reason = "task_interrupted"
+            default_message = "任务已中断，未完成当前运行时步骤"
+        elif status == "failed":
+            state = "failed"
+            default_reason = "task_failed"
+            default_message = "任务失败，未完成当前运行时步骤"
+        elif status == "succeeded":
+            # Task completion alone does not confirm a fallback succeeded.
+            state = "failed"
+            default_reason = "task_completed_unconfirmed"
+            default_message = "任务已完成，但未收到该运行时步骤的完成确认"
+        elif status == "waiting":
+            state = "failed"
+            default_reason = "task_waiting_unconfirmed"
+            default_message = "任务等待用户处理，但未收到此前运行时步骤的完成确认"
+        else:  # queued / preparing / running scope ended without a terminal result
+            state = "failed"
+            default_reason = "task_scope_unconfirmed"
+            default_message = "当前阶段已结束，但未收到该运行时步骤的完成确认"
+        before = task.notices
+        after = settle_open_notices(
+            before,
+            state=state,
+            message=message or default_message,
+            terminal_reason=terminal_reason or default_reason,
+            limit=DEFAULT_NOTICE_LIMIT,
+            owner_kind="task",
+            owner_id=task.id,
+        )
+        task.notices = after
+        task.notices_revision = notice_snapshot_revision(after)
+        return after != before
 
     def _save(self) -> bool:
         """Write tasks.json; False (and ``save_error`` set) when it cannot be written.
@@ -350,7 +476,7 @@ class TaskQueue:
         try:
             with self._save_lock:
                 with self._lock:
-                    data = [t.model_dump(mode="json") for t in self.tasks]
+                    data = [t.to_dict() for t in self.tasks]
                 atomic_write_text(self._file(), json.dumps(data, ensure_ascii=False))
         except OSError as e:
             self.save_error = f"{e.strerror or e}"
@@ -377,7 +503,7 @@ class TaskQueue:
         out = []
         for t in tasks:
             # polled every second: the full style snapshot and tracebacks stay on the server
-            d = t.model_dump(mode="json", exclude={"karaoke", "detail", "warning_stage"})
+            d = t.to_dict(exclude={"karaoke", "detail", "warning_stage"})
             if t.status == "waiting" and t.calibration and t.project_id:
                 try:  # the project's current offset, if one was set meanwhile (detailed mode)
                     shift = self.ws.get(t.project_id).project.calibration.user_shift_ms
@@ -552,6 +678,7 @@ class TaskQueue:
                 for s in t.stages:
                     if s.status == "waiting":
                         s.status = "pending"
+                self._settle_notices_locked(t, status="cancelled")
         self._save()
         return t
 
@@ -573,6 +700,12 @@ class TaskQueue:
             again = {s.key for s in t.stages if s.status == "pending"}
             t.warnings = [w for w in t.warnings if t.warning_stage.get(w) not in again]
             t.warning_stage = {w: k for w, k in t.warning_stage.items() if w in t.warnings}
+            # Retrying starts a fresh attempt; an unfinished prior runtime step
+            # must be closed rather than looking active across the new attempt.
+            self._settle_notices_locked(
+                t, status=t.status, terminal_reason="task_retried",
+                message="任务已重试，前一次运行时步骤未确认完成",
+            )
             prep = _first_open_stage(t) in prep_keys(t)
             t.status = "preparing" if prep else "queued"
             t.error, t.detail, t.message, t.finished = None, None, "等待开始", None
@@ -703,6 +836,10 @@ class TaskQueue:
                     s.status, s.progress, s.message, s.failed_soft = "pending", 0.0, "", False
             t.warnings = [w for w in t.warnings if t.warning_stage.get(w) not in ("align", "export", "audio_readings")]
             t.warning_stage = {w: k for w, k in t.warning_stage.items() if w in t.warnings}
+            self._settle_notices_locked(
+                t, status=t.status, terminal_reason="task_rerun",
+                message="任务重新生成，此前运行时步骤未确认完成",
+            )
             t.status = "queued"
             t.error, t.detail, t.finished = None, None, None
             t.message = (f"已更新 {updated_lines} 行读音，等待重新对齐并导出"
@@ -756,6 +893,9 @@ class TaskQueue:
                     token = CancelToken()
                     self._cancel[task.id] = token
                     task.status = "running"  # taken: a cancel from now on goes through the token
+                    # A fresh worker attempt never inherits an unconfirmed open
+                    # notice from an earlier scope for the same task.
+                    self._settle_notices_locked(task, status="running")
                 self._run(task, token, None, done_status="succeeded")
             except Exception:  # the queue thread must never die (every later task would wait forever)
                 log.exception("task queue worker error")
@@ -768,6 +908,33 @@ class TaskQueue:
 
     def _run(self, task: PipelineTask, token: CancelToken, keys: Optional[tuple[str, ...]], *,
              done_status: TaskStatus) -> None:
+        def sink(payload: dict[str, Any]) -> Any:
+            changed = False
+            canonical: Optional[dict[str, Any]] = None
+            with self._lock:
+                before = task.notices
+                after = merge_notice(
+                    before, payload, limit=DEFAULT_NOTICE_LIMIT,
+                    owner_kind="task", owner_id=task.id,
+                )
+                changed = after != before
+                if changed:
+                    task.notices = after
+                    task.notices_revision = notice_snapshot_revision(after)
+                    nid = payload.get("id")
+                    canonical = next((n for n in after if n.get("id") == nid), None)
+            # Persist each accepted notice transition immediately, not only at
+            # the next periodic stage save, so a crash cannot lose the fact
+            # that an attempt started or reached a terminal state.
+            if changed:
+                self._save_during(task)
+            return canonical if canonical is not None else payload
+
+        with notice_scope(sink, owner_kind="task", owner_id=task.id):
+            self._run_in_scope(task, token, keys, done_status=done_status)
+
+    def _run_in_scope(self, task: PipelineTask, token: CancelToken, keys: Optional[tuple[str, ...]], *,
+                      done_status: TaskStatus) -> None:
         with self._lock:
             dropped = task.status == "cancelled" or token.cancelled  # cancelled while being picked up
             if dropped:
@@ -776,9 +943,14 @@ class TaskQueue:
                     # stopped by the server shutting down before it began: not the user's cancel —
                     # it simply starts again after the restart
                     task.status, task.message = ("preparing", "读取视频和歌词") if keys else ("queued", "排队中")
+                    self._settle_notices_locked(
+                        task, status=task.status, terminal_reason="service_stopping",
+                        message="服务关闭，当前运行时步骤未完成",
+                    )
                 else:
                     task.status, task.message = "cancelled", "已取消"
                     task.finished = task.finished or utcnow()
+                    self._settle_notices_locked(task, status="cancelled")
             else:
                 task.status, task.message = ("preparing" if keys else "running"), "开始"
         self._save_during(task)  # never while holding self._lock (the save lock is always taken first)
@@ -793,42 +965,57 @@ class TaskQueue:
                 task.message = "完成" if done_status == "succeeded" else "排队中"
                 if done_status == "succeeded":
                     task.progress = 1.0
+                self._settle_notices_locked(task, status=done_status)
         except WaitForUser as w:
             # (stages first, then the task: a reader never sees a finished task with a running stage)
-            if token.cancelled:  # cancelled just as it came to ask: stays cancelled
-                self._mark_running_stage(task, "pending")
-                task.status, task.message = "cancelled", "已取消"
-                return  # (finally still runs)
-            for s in task.stages:
-                if s.status == "running":
-                    s.status, s.message = "waiting", str(w)
-            task.status, task.message = "waiting", str(w)
+            with self._lock:
+                if token.cancelled:  # cancelled just as it came to ask: stays cancelled
+                    self._mark_running_stage(task, "pending")
+                    task.status, task.message = "cancelled", "已取消"
+                    self._settle_notices_locked(task, status="cancelled")
+                    return  # (finally still runs)
+                for s in task.stages:
+                    if s.status == "running":
+                        s.status, s.message = "waiting", str(w)
+                task.status, task.message = "waiting", str(w)
+                self._settle_notices_locked(task, status="waiting")
         except Cancelled:
-            if self._stop:  # the server is shutting down: not the user's cancel
-                self._mark_running_stage(task, "pending")
-                if keys:  # was preparing: prepared again on the next start
-                    task.status, task.message = "preparing", "读取视频和歌词"
+            with self._lock:
+                if self._stop:  # the server is shutting down: not the user's cancel
+                    self._mark_running_stage(task, "pending")
+                    if keys:  # was preparing: prepared again on the next start
+                        task.status, task.message = "preparing", "读取视频和歌词"
+                    else:
+                        task.status, task.message = "interrupted", "服务关闭时中断，可以重试"
+                    self._settle_notices_locked(
+                        task, status=task.status, terminal_reason="service_stopping",
+                        message="服务关闭，当前运行时步骤未完成",
+                    )
                 else:
-                    task.status, task.message = "interrupted", "服务关闭时中断，可以重试"
-            else:
-                self._mark_running_stage(task, "pending")
-                task.status, task.message = "cancelled", "已取消"
+                    self._mark_running_stage(task, "pending")
+                    task.status, task.message = "cancelled", "已取消"
+                    self._settle_notices_locked(task, status="cancelled")
         except Exception as e:  # report the real reason on the task
             error = str(e) if isinstance(e, S.ServiceError) else f"{type(e).__name__}: {e}"
-            self._mark_running_stage(task, "failed", error)
-            task.error = error
-            task.detail = traceback.format_exc(limit=8)
+            with self._lock:
+                self._mark_running_stage(task, "failed", error)
+                task.error = error
+                task.detail = traceback.format_exc(limit=8)
+                task.message = "失败"
+                task.status = "failed"
+                self._settle_notices_locked(task, status="failed")
             from .diagnostics import failure
 
             failure(f"任务 {task.id}（{task.name}）", error, task.detail)
-            task.message = "失败"
-            task.status = "failed"
         finally:
             if task.status in ("succeeded", "failed", "cancelled"):
                 task.finished = utcnow()
             with self._lock:
                 if self._cancel.get(task.id) is token:  # a retry may already have registered a new one
                     self._cancel.pop(task.id, None)
+                # Safety net for every early return/exception path: an open
+                # notice never survives the worker scope that published it.
+                self._settle_notices_locked(task, status=task.status)
             self._save_during(task)
 
     @staticmethod
@@ -943,6 +1130,58 @@ def _warn(task: PipelineTask, text: str) -> None:
     if text not in task.warnings:
         task.warnings.append(text)
         task.warning_stage[text] = task.current_stage
+
+
+_NON_DEGRADABLE_REASON_CODES = frozenset({
+    "cleanup_unconfirmed",
+    "cpu_cleanup_unconfirmed",
+    "cleanup_failed",
+    "cpu_cleanup_failed",
+    "windows_job_unavailable",
+})
+_NON_DEGRADABLE_EXCEPTION_NAMES = frozenset({
+    "WorkerAdmissionBlocked",
+    "WorkerJobUnavailable",
+    "WorkerSpawnCleanupError",
+    "AsrCpuFallbackError",
+    "CpuFallbackError",
+})
+
+
+def _must_not_degrade(exc: BaseException) -> bool:
+    """Whether an optional stage must propagate rather than skip/fallback.
+
+    A normal backend failure can be handled by the stage's existing optional
+    policy.  An error saying a worker or CPU fallback failed before its
+    resources were confirmed cleaned up is different: skipping it would let
+    the pipeline continue while a process may still own the runtime.  Walk the
+    explicit cause/context/exception-group chain without following arbitrary
+    attributes (which could execute properties or leak unrelated data).
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, BaseException):
+            continue
+        ident = id(current)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if type(current).__name__ in _NON_DEGRADABLE_EXCEPTION_NAMES:
+            return True
+        if getattr(current, "cleanup", None) is True:
+            return True
+        if getattr(current, "reason_code", None) in _NON_DEGRADABLE_REASON_CODES:
+            return True
+        for link in ("__cause__", "__context__"):
+            linked = getattr(current, link, None)
+            if isinstance(linked, BaseException):
+                stack.append(linked)
+        children = getattr(current, "exceptions", ())
+        if isinstance(children, tuple):
+            stack.extend(child for child in children if isinstance(child, BaseException))
+    return False
 
 
 def stage_import(q, task, cfg, cancel, progress):
@@ -1079,7 +1318,9 @@ def pair_translation(h: "S.ProjectHandle", text: Optional[str]) -> int:
         if pairs:
             S.apply_track(h, "translation", pairs)
         return len(pairs)
-    except Exception:  # a translation is a bonus, never a reason to fail
+    except Exception as e:  # a translation is a bonus, never a reason to fail
+        if _must_not_degrade(e):
+            raise
         return 0
 
 
@@ -1103,6 +1344,8 @@ def stage_readings(q, task, cfg, cancel, progress):
     except Cancelled:
         raise
     except Exception as e:  # rule readings are still usable
+        if _must_not_degrade(e):
+            raise
         _warn(task, f"AI 注音失败，使用规则读音：{e}")
         return SKIPPED_ON_ERROR
     rep = out["report"]
@@ -1134,7 +1377,9 @@ def stage_separate(q, task, cfg, cancel, progress):
         from .audio.separation import ensure_available
 
         ensure_available()
-    except Exception:
+    except Exception as e:
+        if _must_not_degrade(e):
+            raise
         _warn(task, "未安装人声分离组件：使用原曲对齐，也无法生成降低人声的视频")
         return SKIPPED_ON_ERROR
     try:
@@ -1144,6 +1389,8 @@ def stage_separate(q, task, cfg, cancel, progress):
     except Cancelled:
         raise
     except Exception as e:
+        if _must_not_degrade(e):
+            raise
         _warn(task, f"人声分离失败，使用原曲对齐：{e}")
         return SKIPPED_ON_ERROR
     return cfg.simple.separation_preset  # 阶段状态里显示用了哪个模型
@@ -1197,6 +1444,8 @@ def _auto_calibrate(task: PipelineTask, h: "S.ProjectHandle", cancel: CancelToke
         est = run_heavy(lambda: estimate_lrc_shift(h, cancel=cancel, progress=lambda f, m="": progress(f * 0.95, m)),
                         lambda m: progress(0.0, m), cancel, holder=_holder(task, "偏移检测"))
     except S.ServiceError as e:
+        if _must_not_degrade(e):
+            raise
         task.calibration["auto"] = {"reason": str(e)}
         return None
     auto = {"shift_ms": est["shift_ms"], "tight": round(est["tight"], 3), "lines": est["lines"],
@@ -1298,6 +1547,8 @@ def stage_audio_readings(q, task, cfg, cancel, progress):
     except Cancelled:
         raise
     except Exception as e:
+        if _must_not_degrade(e):
+            raise
         _warn(task, f"听音注音已跳过：{e}")
         return SKIPPED_ON_ERROR
 

@@ -187,17 +187,33 @@ def cmd_asr_download(a) -> None:
     _print(out)
 
 
+def _cli_notice_scope(owner_id: str):
+    from .runtime_notices import notice_scope
+
+    def sink(notice: dict) -> None:
+        nid = str(notice.get("id") or "").strip()
+        state = str(notice.get("state") or "")
+        stage = str(notice.get("stage") or "")
+        message = str(notice.get("message") or "").strip()
+        if message:
+            prefix = f"[ROCm 回退提醒 #{nid}]" if nid else "[ROCm 回退提醒]"
+            print(f"\n{prefix} {state} ({stage}): {message}", file=sys.stderr, flush=True)
+
+    return notice_scope(sink, owner_kind="cli", owner_id=owner_id)
+
+
 def cmd_audio_readings(a) -> None:
     h = S.open_dir(Path(a.project))
-    out = S.run_audio_readings(
-        h,
-        line_ids=a.lines,
-        scope=a.scope,
-        preset=a.preset,
-        device=a.device,
-        audio_role=a.role,
-        progress=_progress,
-    )
+    with _cli_notice_scope(f"audio-readings:{h.project.id}"):
+        out = S.run_audio_readings(
+            h,
+            line_ids=a.lines,
+            scope=a.scope,
+            preset=a.preset,
+            device=a.device,
+            audio_role=a.role,
+            progress=_progress,
+        )
     print(file=sys.stderr)
     rep = out["report"]
     meta_lines = (out.get("audio_meta") or {}).get("lines") or {}
@@ -232,7 +248,8 @@ def cmd_audio(a) -> None:
 
 def cmd_separate(a) -> None:
     h = S.open_dir(Path(a.project))
-    out = S.run_separation(h, a.preset, progress=_progress, device=a.device)
+    with _cli_notice_scope(f"separate:{h.project.id}"):
+        out = S.run_separation(h, a.preset, progress=_progress, device=a.device)
     print(file=sys.stderr)
     _print(out)
 
@@ -286,7 +303,8 @@ def cmd_align(a) -> None:
     cfg = _parse_set(a.set)
     if a.backend:
         cfg["backend"] = a.backend
-    r = S.run_align(h, line_ids=a.lines, audio_role=a.role, config=cfg or None, progress=_progress)
+    with _cli_notice_scope(f"align:{h.project.id}"):
+        r = S.run_align(h, line_ids=a.lines, audio_role=a.role, config=cfg or None, progress=_progress)
     print(file=sys.stderr)
     failed = [u for u in r.units if u.status != "ok"]
     _print({"result_id": r.id, "units": len(r.units), "failed": len(failed), "issues": len(r.issues),
@@ -501,10 +519,17 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
             SYNCHRONIZE = 0x00100000
             WAIT_OBJECT_0 = 0x00000000
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
             if not handle:
                 return False

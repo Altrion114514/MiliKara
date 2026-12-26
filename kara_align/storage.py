@@ -319,6 +319,7 @@ _SEPARATION_COMPANIONS = {
         ["mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml"],
     "model_bs_roformer_ep_317_sdr_12.9755.ckpt": ["model_bs_roformer_ep_317_sdr_12.9755.yaml"],
     "melband_roformer_instvox_duality_v2.ckpt": ["config_melbandroformer_instvoc_duality.yaml"],
+    "MDX23C-8KFFT-InstVoc_HQ.ckpt": ["model_2_stem_full_band_8k.yaml"],
 }
 _ALIGNMENT_LABELS = {
     "models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn":

@@ -72,8 +72,19 @@ def test_one_gpu_or_cuda_keeps_the_default_device(runs):
 
 
 def test_a_card_is_tried_once_in_a_process_of_its_own(monkeypatch):
+    from kara_align.align.backends import rocm_process
+
     monkeypatch.setattr(gpu, "_runs", {})
-    monkeypatch.setattr(gpu, "_PROBE", "import os, sys; os._exit(0 if sys.argv[1] == '0' else 1)")
+    probes = []
+
+    def run_managed_process(argv, *, timeout_s, **kwargs):
+        probes.append((list(argv), timeout_s))
+        return SimpleNamespace(returncode=0 if argv[-1] == "0" else 1)
+
+    monkeypatch.setattr(rocm_process, "run_managed_process", run_managed_process)
     assert gpu._card_runs(0) and not gpu._card_runs(1)
-    monkeypatch.setattr(gpu, "_PROBE", "raise SystemExit(1)")
     assert gpu._card_runs(0) and not gpu._card_runs(1)  # remembered
+    assert probes == [
+        ([gpu.sys.executable, "-c", gpu._PROBE, "0"], 120.0),
+        ([gpu.sys.executable, "-c", gpu._PROBE, "1"], 120.0),
+    ]

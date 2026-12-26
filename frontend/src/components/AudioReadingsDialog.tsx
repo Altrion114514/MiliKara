@@ -9,7 +9,7 @@ import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
 import type {
   AsrDownloadSource, AsrPresetInfo, AudioLineMeta, AudioReadingOutput, AudioSegmentMeta, Job, ProjectView,
 } from '@/lib/types';
-import { run, toast } from '@/store/app';
+import { cancelJob, observeJobSnapshot, run, toast, trackJob, useApp } from '@/store/app';
 import { reexportTask, saveSettings, useSimple } from '@/store/simple';
 import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
 import {
@@ -46,7 +46,10 @@ export function AudioReadingsDialog({
   const [showRejected, setShowRejected] = useState(false);
 
   const [dlJob, setDlJob] = useState<Job | null>(null);
-  const [runJob, setRunJob] = useState<Job | null>(null);
+  const [runJobId, setRunJobId] = useState<string | null>(null);
+  // Subscribe to the job's snapshots. store.trackJob owns the single poller and
+  // keeps following it (and delivering runtime notices) after this dialog unmounts.
+  const runJob = useApp((s) => (runJobId ? s.jobs[runJobId] ?? null : null));
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const cancellingRef = useRef<string | null>(null);
   const terminalJobsRef = useRef<Map<string, Job>>(new Map());
@@ -122,7 +125,6 @@ export function AudioReadingsDialog({
   }, [clearCancellingIf]);
 
   const updateDlJob = useCallback((j: Job) => applyJobUpdate(j, setDlJob), [applyJobUpdate]);
-  const updateRunJob = useCallback((j: Job) => applyJobUpdate(j, setRunJob), [applyJobUpdate]);
 
   const pollJob = useCallback(async (
     initial: Job,
@@ -177,24 +179,50 @@ export function AudioReadingsDialog({
     return () => { cancelled = true; };
   }, [preset, selectedPreset?.requires_download, selectedPreset?.label, pollJob, updateDlJob, loadPresets]);
 
-  const cancelActiveJob = async (job: Job, onUpdate: (j: Job) => void) => {
+  const cancelDownloadJob = async (job: Job) => {
     if (cancellingRef.current === job.id || cancellingId === job.id) return;
     cancellingRef.current = job.id;
     setCancellingId(job.id);
     try {
       const j = await api.post<Job>(`/api/jobs/${job.id}/cancel`, {});
       if (!aliveRef.current) return;
-      onUpdate(j);
+      updateDlJob(j);
     } catch (e: any) {
       if (!aliveRef.current) return;
       try {
         const latest = await api.get<Job>(`/api/jobs/${job.id}`);
         if (!aliveRef.current) return;
         if (!isLive(latest)) {
-          onUpdate(latest);
+          updateDlJob(latest);
           return;
         }
+        updateDlJob(latest);
       } catch { /* fall through to original cancel error */ }
+      clearCancellingIf(job.id);
+      toast('error', '取消失败', readableError(e?.message ?? e));
+    }
+  };
+
+  const cancelRunJob = async (job: Job) => {
+    if (cancellingRef.current === job.id || cancellingId === job.id) return;
+    cancellingRef.current = job.id;
+    setCancellingId(job.id);
+    try {
+      const j = await cancelJob(job.id);
+      if (!aliveRef.current) return;
+      if (!isLiveJob(j)) clearCancellingIf(job.id);
+    } catch (e: any) {
+      if (!aliveRef.current) return;
+      try {
+        // cancelJob threw before reaching the store. A terminal snapshot here is
+        // authoritative: the global tracker settles it without an error toast,
+        // because the user already knows they asked to cancel.
+        const latest = await api.get<Job>(`/api/jobs/${job.id}`);
+        const j = observeJobSnapshot(latest, { notifyTerminal: false });
+        if (!aliveRef.current) return;
+        if (!isLiveJob(j)) { clearCancellingIf(job.id); return; }
+      } catch { /* fall through to original cancel error */ }
+      if (!aliveRef.current) return;
       clearCancellingIf(job.id);
       toast('error', '取消失败', readableError(e?.message ?? e));
     }
@@ -254,40 +282,46 @@ export function AudioReadingsDialog({
     };
     if (initialLineIds?.length) body.line_ids = initialLineIds;
     const j = await api.post<Job>(`/api/projects/${projectId}/readings/audio`, body);
-    await pollJob(j, updateRunJob, () => setRunJob(null), (done) => {
-      if (done.status === 'succeeded') {
-        const res = done.output as AudioReadingOutput | null;
-        if (!res?.report) {
-          setError('未返回有效听音结果');
-          return;
-        }
-        setOutput(res);
-        setOverrides({});
-        setEditingSeg(null);
-        setShowRejected(false);
-        const metaLines = res.audio_meta?.lines ?? {};
-        const autoChecked = new Set<string>();
-        for (const lr of res.report.lines) {
-          if (lr.status !== 'ok') continue;
-          const m = metaLines[lr.line_id];
-          if (m && m.confidence === 'high' && m.segments.some((s) => s.confidence !== 'rejected')) {
-            autoChecked.add(lr.line_id);
+    setRunJobId(j.id);
+    trackJob(j, {
+      label: '听音注音',
+      onDone: (done) => {
+        if (!aliveRef.current) return;
+        clearCancellingIf(done.id);
+        terminalJobsRef.current.set(done.id, done);
+        setRunJobId(null);
+        if (done.status === 'succeeded') {
+          const res = done.output as AudioReadingOutput | null;
+          if (!res?.report) {
+            setError('未返回有效听音结果');
+            return;
           }
-        }
-        // If nothing was auto-checked as high confidence, select medium changed lines for convenience when single-line
-        if (autoChecked.size === 0 && initialLineIds?.length) {
+          setOutput(res);
+          setOverrides({});
+          setEditingSeg(null);
+          setShowRejected(false);
+          const metaLines = res.audio_meta?.lines ?? {};
+          const autoChecked = new Set<string>();
           for (const lr of res.report.lines) {
-            if (lr.status === 'ok' && metaLines[lr.line_id]?.segments?.some((s) => s.confidence !== 'rejected')) {
+            if (lr.status !== 'ok') continue;
+            const m = metaLines[lr.line_id];
+            if (m && m.confidence === 'high' && m.segments.some((s) => s.confidence !== 'rejected')) {
               autoChecked.add(lr.line_id);
             }
           }
+          // If nothing was auto-checked as high confidence, select medium changed lines for convenience when single-line
+          if (autoChecked.size === 0 && initialLineIds?.length) {
+            for (const lr of res.report.lines) {
+              if (lr.status === 'ok' && metaLines[lr.line_id]?.segments?.some((s) => s.confidence !== 'rejected')) {
+                autoChecked.add(lr.line_id);
+              }
+            }
+          }
+          setSelected(autoChecked);
+        } else if (done.status === 'failed') {
+          setError(readableError(done.error || '听音识别失败'));
         }
-        setSelected(autoChecked);
-      } else if (done.status === 'failed') {
-        setError(readableError(done.error || '听音识别失败'));
-      } else if (done.status === 'cancelled') {
-        toast('info', '已取消听音识别');
-      }
+      },
     });
   }, '听音识别失败');
 
@@ -544,7 +578,7 @@ export function AudioReadingsDialog({
               <Progress value={dlJob.progress} label="模型下载进度" />
             </div>
             <Button size="xs" variant="ghost" disabled={cancellingId === dlJob.id}
-              onClick={() => void cancelActiveJob(dlJob, updateDlJob)}>
+              onClick={() => void cancelDownloadJob(dlJob)}>
               {cancellingId === dlJob.id ? '正在取消…' : '取消'}
             </Button>
           </div>
@@ -560,7 +594,7 @@ export function AudioReadingsDialog({
               <Progress value={runJob.progress} label="听音识别进度" />
             </div>
             <Button size="xs" variant="ghost" disabled={cancellingId === runJob.id}
-              onClick={() => void cancelActiveJob(runJob, updateRunJob)}>
+              onClick={() => void cancelRunJob(runJob)}>
               {cancellingId === runJob.id ? '正在取消…' : '取消'}
             </Button>
           </div>

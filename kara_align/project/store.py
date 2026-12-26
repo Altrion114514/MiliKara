@@ -13,6 +13,7 @@ of a project; clearing them never loses user data.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -26,22 +27,165 @@ from ..models import FMT_PROJECT, PROJECT_ID_PATTERN, SCHEMA_VERSION, SHA256_PAT
 
 PROJECT_FILE = "project.json"
 MAX_PROJECT_JSON_BYTES = 64 * 1024 * 1024
+_log = logging.getLogger(__name__)
 
 
 class ProjectError(Exception):
     pass
 
 
+def _strip_extended_prefix(raw: str) -> str:
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _norm_resolved(path: Path) -> Path:
+    try:
+        resolved = Path(_strip_extended_prefix(str(path.resolve())))
+    except OSError:
+        resolved = Path(_strip_extended_prefix(os.path.abspath(str(path))))
+    return Path(os.path.normcase(str(resolved)))
+
+
+def _norm_realpath(path: Path) -> Path:
+    try:
+        resolved = Path(_strip_extended_prefix(os.path.realpath(str(path))))
+    except OSError:
+        resolved = Path(_strip_extended_prefix(os.path.abspath(str(path))))
+    return Path(os.path.normcase(str(resolved)))
+
+
+def _paths_overlap_pair(na: Path, nb: Path) -> bool:
+    if na == nb:
+        return True
+    try:
+        return na.is_relative_to(nb) or nb.is_relative_to(na)
+    except ValueError:
+        return False
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return (
+        _paths_overlap_pair(_norm_resolved(a), _norm_resolved(b))
+        or _paths_overlap_pair(_norm_realpath(a), _norm_realpath(b))
+    )
+
+
+def _bundled_models_root_raw() -> Optional[Path]:
+    env = os.environ.get("KARA_ALIGN_BUNDLED_MODELS", "").strip()
+    if not env:
+        return None
+    return Path(env).expanduser()
+
+
+def _path_is_within(cand: Path, root: Path) -> bool:
+    if cand == root:
+        return True
+    try:
+        return cand.is_relative_to(root)
+    except ValueError:
+        return False
+
+
+def _overlaps_bundled_root(path: Path, bundled_root: Optional[Path]) -> bool:
+    if bundled_root is None:
+        return False
+    nb_res = _norm_resolved(bundled_root)
+    nb_real = _norm_realpath(bundled_root)
+    p = Path(path).expanduser()
+    if _paths_overlap_pair(_norm_resolved(p), nb_res) or _paths_overlap_pair(_norm_realpath(p), nb_real):
+        return True
+    # Also inspect existing ancestors to catch junctions/symlinks on an
+    # intermediate directory even when the leaf path does not exist yet.
+    for anc in p.parents:
+        try:
+            exists = anc.exists() or anc.is_symlink()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        if _path_is_within(_norm_resolved(anc), nb_res) or _path_is_within(_norm_realpath(anc), nb_real):
+            return True
+    return False
+
+
+def is_bundled_models_path(path: str | Path) -> bool:
+    """Return True iff ``path`` (or an existing reparse ancestor) resolves into ``KARA_ALIGN_BUNDLED_MODELS``."""
+    raw = _bundled_models_root_raw()
+    if raw is None:
+        return False
+    nb_res = _norm_resolved(raw)
+    nb_real = _norm_realpath(raw)
+    p = Path(path).expanduser()
+    if _path_is_within(_norm_resolved(p), nb_res) or _path_is_within(_norm_realpath(p), nb_real):
+        return True
+    for anc in p.parents:
+        try:
+            exists = anc.exists() or anc.is_symlink()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        anc_res = _norm_resolved(anc)
+        anc_real = _norm_realpath(anc)
+        # Only treat an ancestor as redirecting ``path`` into bundled when it
+        # itself lies inside bundled (not merely being a parent of bundled).
+        if _path_is_within(anc_res, nb_res) or _path_is_within(anc_real, nb_real):
+            return True
+    return False
+
+
+def assert_not_bundled_write_target(path: str | Path, *, what: str = "写入目标") -> Path:
+    """Refuse any write/move/download targeting the read-only bundled models directory."""
+    p = Path(path).expanduser()
+    raw = _bundled_models_root_raw()
+    if raw is not None and (is_bundled_models_path(p) or _paths_overlap(p, raw)):
+        raise RuntimeError(f"拒绝将只读内置模型目录作为{what}：{p}")
+    return p
+
+
+def _safe_fallback_home(bundled_root: Optional[Path]) -> Path:
+    primary = Path.home() / ".kara_align"
+    if bundled_root is None or not _overlaps_bundled_root(primary, bundled_root):
+        return primary
+    # Only touch tempfile.gettempdir() lazily when the user's home overlaps bundled.
+    try:
+        temp_candidate = Path(tempfile.gettempdir()) / "milikara-home"
+    except OSError:
+        temp_candidate = None
+    if temp_candidate is not None and not _overlaps_bundled_root(temp_candidate, bundled_root):
+        return temp_candidate
+    raise RuntimeError("无法找到不与只读内置模型目录重叠的安全用户目录")
+
+
 def home_dir() -> Path:
-    return Path(os.environ.get("KARA_ALIGN_HOME", Path.home() / ".kara_align")).expanduser()
+    cand = Path(os.environ.get("KARA_ALIGN_HOME", Path.home() / ".kara_align")).expanduser()
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(cand, bundled_root):
+        fallback = _safe_fallback_home(bundled_root)
+        _log.warning("home dir %s overlaps read-only bundled models dir %s; redirecting to %s", cand, bundled_root, fallback)
+        return fallback
+    return cand
 
 
 def _writable_models_root() -> Path:
     env = os.environ.get("KARA_ALIGN_MODELS")
     if env:
-        return Path(env).expanduser()
-    app = Path(__file__).resolve().parents[2]
-    return app / "models" if (app / "pyproject.toml").exists() or (app / "models").is_dir() else home_dir() / "models"
+        cand = Path(env).expanduser()
+    else:
+        app = Path(__file__).resolve().parents[2]
+        cand = app / "models" if (app / "pyproject.toml").exists() or (app / "models").is_dir() else home_dir() / "models"
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(cand, bundled_root):
+        _log.warning("writable models dir %s overlaps read-only bundled models dir %s; redirecting to user home", cand, bundled_root)
+        cand = home_dir() / "models"
+        if _overlaps_bundled_root(cand, bundled_root):
+            cand = _safe_fallback_home(bundled_root) / "models"
+        assert_not_bundled_write_target(cand, what="可写模型根目录")
+    return cand
 
 
 def models_dir(kind: str = "") -> Path:
@@ -51,24 +195,30 @@ def models_dir(kind: str = "") -> Path:
     ``<home>/models`` when installed as a package (its folder may not be writable)."""
     root = _writable_models_root()
     p = root / kind if kind else root
-    p.mkdir(parents=True, exist_ok=True)
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(p, bundled_root):
+        _log.warning("models dir %s overlaps read-only bundled models dir %s; redirecting to fallback home", p, bundled_root)
+        fallback = _safe_fallback_home(bundled_root) / "models"
+        p = fallback / kind if kind else fallback
+        assert_not_bundled_write_target(p, what="可写模型目录")
+    if not p.is_dir():
+        p.mkdir(parents=True, exist_ok=True)
     return p
 
 
 def bundled_models_dir(kind: str = "") -> Optional[Path]:
     """Read-only base models shipped inside an installed desktop bundle (.app / Setup.exe), when
     distinct from the writable :func:`models_dir`.  Never creates directories or writes here."""
-    env = os.environ.get("KARA_ALIGN_BUNDLED_MODELS", "").strip()
-    if not env:
+    raw = _bundled_models_root_raw()
+    if raw is None:
         return None
-    root = Path(env).expanduser()
-    p = root / kind if kind else root
+    p = raw / kind if kind else raw
     if not p.is_dir():
         return None
     try:
         w = _writable_models_root()
         w_sub = w / kind if kind else w
-        if p.resolve() == w_sub.resolve():
+        if _paths_overlap(p, w_sub):
             return None
     except OSError:
         pass
@@ -77,20 +227,45 @@ def bundled_models_dir(kind: str = "") -> Optional[Path]:
 
 def app_overlay_dir() -> Path:
     """User-writable hot-update overlay directory for installed desktop builds."""
-    return home_dir() / "app-overlay"
+    p = home_dir() / "app-overlay"
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(p, bundled_root):
+        _log.warning("app overlay dir %s overlaps read-only bundled models dir %s; redirecting to fallback home", p, bundled_root)
+        p = _safe_fallback_home(bundled_root) / "app-overlay"
+        assert_not_bundled_write_target(p, what="更新覆盖目录")
+    return p
 
 
-def cache_dir(kind: str = "") -> Path:
+def _cache_root(kind: str = "") -> Path:
     p = home_dir() / "cache"
     if kind:
         p = p / kind
-    p.mkdir(parents=True, exist_ok=True)
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(p, bundled_root):
+        _log.warning("cache dir %s overlaps read-only bundled models dir %s; redirecting to fallback home", p, bundled_root)
+        p = _safe_fallback_home(bundled_root) / "cache"
+        if kind:
+            p = p / kind
+        assert_not_bundled_write_target(p, what="缓存目录")
+    return p
+
+
+def cache_dir(kind: str = "") -> Path:
+    p = _cache_root(kind)
+    if not p.is_dir():
+        p.mkdir(parents=True, exist_ok=True)
     return p
 
 
 def projects_root() -> Path:
     p = home_dir() / "projects"
-    p.mkdir(parents=True, exist_ok=True)
+    bundled_root = _bundled_models_root_raw()
+    if bundled_root is not None and _overlaps_bundled_root(p, bundled_root):
+        _log.warning("projects dir %s overlaps read-only bundled models dir %s; redirecting to fallback home", p, bundled_root)
+        p = _safe_fallback_home(bundled_root) / "projects"
+        assert_not_bundled_write_target(p, what="项目目录")
+    if not p.is_dir():
+        p.mkdir(parents=True, exist_ok=True)
     return p
 
 

@@ -2,6 +2,7 @@ import builtins
 import json
 import logging
 import os
+import re
 import sys
 import types
 
@@ -257,7 +258,26 @@ def test_backend_info_names_the_device_without_loading_the_model():
 
     b = MMSJapaneseBackend(device="cpu")
     assert b.info().extra["device"] == "cpu" and b._entry is None  # recorded in results, nothing loaded
-    assert MMSJapaneseBackend(device="auto").info().extra["device"] in ("cpu", "mps", "cuda")
+    device = MMSJapaneseBackend(device="auto").info().extra["device"]
+    assert device in ("cpu", "mps", "cuda") or re.fullmatch(r"cuda:(0|[1-9][0-9]*)", device)
+    if device.startswith("cuda:"):
+        import torch
+
+        from kara_align import gpu
+
+        if gpu.is_rocm(torch):
+            # The reported ROCm index must be exactly the card the shared
+            # managed probe selected (including canonical index zero).
+            assert gpu.probed_cuda_device(torch) == device
+
+
+def _clear_model_cache(model_id, revision, device):
+    """Model cache entries also carry the resolved source provenance."""
+    from kara_align.align.backends import wav2vec2_ctc as backend_module
+    with backend_module._LOCK:
+        for key in list(backend_module._MODEL_CACHE):
+            if key[:3] == (model_id, revision, device):
+                backend_module._MODEL_CACHE.pop(key, None)
 
 
 def test_alignment_model_loads_local_snapshot_without_the_hub(tmp_path, monkeypatch, caplog):
@@ -310,11 +330,11 @@ def test_alignment_model_loads_local_snapshot_without_the_hub(tmp_path, monkeypa
         AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=_fe_from_pretrained),
     )
     monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers))
-    W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+    _clear_model_cache(str(snap), None, "cpu")
     try:
         entry = W.load_model(str(snap), None, "cpu")
     finally:
-        W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+        _clear_model_cache(str(snap), None, "cpu")
 
     assert entry["sample_rate"] == 16000
     assert calls == [(str(snap), {"local_files_only": True})] * 3
@@ -329,14 +349,14 @@ def test_alignment_model_loads_local_snapshot_without_the_hub(tmp_path, monkeypa
         AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=_fe_fail),
     )
     monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers_no_fe))
-    W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+    _clear_model_cache(str(snap), None, "cpu")
     try:
         with caplog.at_level(logging.WARNING, logger=W.__name__):
             entry2 = W.load_model(str(snap), None, "cpu")
         assert entry2["sample_rate"] == 16000 and entry2["do_normalize"] is True
         assert any("AutoFeatureExtractor load failed" in r.message for r in caplog.records)
     finally:
-        W._MODEL_CACHE.pop((str(snap), None, "cpu"), None)
+        _clear_model_cache(str(snap), None, "cpu")
 
     # Configured model_id + revision remain in info() and emission cache keys when loaded from Hub snapshot
     cache_root = tmp_path / "models"
@@ -348,26 +368,33 @@ def test_alignment_model_loads_local_snapshot_without_the_hub(tmp_path, monkeypa
     monkeypatch.setenv("KARA_ALIGN_MODELS", str(cache_root))
     monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_transformers))
     calls.clear()
-    W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+    _clear_model_cache("org/m", "rev123", "cpu")
     try:
         be = W.Wav2Vec2CTCBackend(model_id="org/m", revision="rev123", device="cpu")
         assert be.sample_rate == 16000
         assert calls == [(str(hub_snap), {"local_files_only": True})] * 3
         info = be.info()
         assert info.model_id == "org/m" and info.model_revision == "rev123"
-        # Compare local snapshot load vs Hub fallback load: info() and emission cache key must be identical
+        # Two physically distinct local snapshots with identical bytes still
+        # have distinct source identities.  Their semantic content fingerprint
+        # matches, but P1-11 requires the concrete binding in the cache key.
         monkeypatch.setattr(W, "_local_snapshot_path", lambda *a: None)
-        monkeypatch.setattr(W, "_download_hub_snapshot", lambda *a: None)
-        W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+        monkeypatch.setattr(W, "_download_hub_snapshot", lambda *a: str(snap))
+        _clear_model_cache("org/m", "rev123", "cpu")
         be_hub = W.Wav2Vec2CTCBackend(model_id="org/m", revision="rev123", device="cpu")
         be_hub.sample_rate
         info_hub = be_hub.info()
-        assert info == info_hub
-        assert emission_cache_key("sha", "vocals", 0, info, 20.0, 3.0, "resample_poly->16000") == emission_cache_key(
+        assert info.extra["source_fingerprint"] == info_hub.extra["source_fingerprint"]
+        assert {
+            key: value for key, value in info.extra.items() if key != "source_identity"
+        } == {
+            key: value for key, value in info_hub.extra.items() if key != "source_identity"
+        }
+        assert emission_cache_key("sha", "vocals", 0, info, 20.0, 3.0, "resample_poly->16000") != emission_cache_key(
             "sha", "vocals", 0, info_hub, 20.0, 3.0, "resample_poly->16000"
         )
     finally:
-        W._MODEL_CACHE.pop(("org/m", "rev123", "cpu"), None)
+        _clear_model_cache("org/m", "rev123", "cpu")
 
 
 def test_local_snapshot_path_requires_complete_weights_and_tokenizer(tmp_path):
@@ -552,8 +579,8 @@ def test_wav2vec2_fast_path_respects_hf_endpoint_offline_and_shard_safety(tmp_pa
         AutoFeatureExtractor=types.SimpleNamespace(from_pretrained=lambda *a, **kw: types.SimpleNamespace(sampling_rate=16000, do_normalize=True)),
     )
     monkeypatch.setattr(W, "_import_ml", lambda: (object(), fake_tf))
-    W._MODEL_CACHE.pop(("org/offline", None, "cpu"), None)
+    _clear_model_cache("org/offline", None, "cpu")
     try:
         W.load_model("org/offline", None, "cpu")
     finally:
-        W._MODEL_CACHE.pop(("org/offline", None, "cpu"), None)
+        _clear_model_cache("org/offline", None, "cpu")

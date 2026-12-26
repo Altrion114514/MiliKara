@@ -3,6 +3,7 @@
 
 import { create } from 'zustand';
 import { api, readableError, uploadWithProgress } from '@/lib/api';
+import { ingestRuntimeNotices } from '@/lib/runtimeNotices';
 import type { AiProviderInfo, AppSettings, KaraokeStyle, PipelineTask, SettingsPatch, TaskStyleOptions } from '@/lib/types';
 import { loadProjects, openProject, refreshProject, run, setStep, toast, useApp, type Step } from './app';
 
@@ -122,7 +123,13 @@ const ACTIVE = new Set(['preparing', 'queued', 'running']);
 const footprint = (t: PipelineTask) => `${t.status}|${t.stages.map((x) => x.status).join(',')}`;
 
 export async function loadTasks() {
-  const tasks = (await api.get<PipelineTask[]>('/api/tasks')).map((t) => (t.error ? { ...t, error: readableError(t.error) } : t));
+  const rawTasks = await api.get<PipelineTask[]>('/api/tasks');
+  // Feed every returned snapshot (including terminal/waiting/unrendered ones)
+  // to the inbox before local status transitions/toasts are computed.
+  if (Array.isArray(rawTasks)) {
+    for (const raw of rawTasks) ingestRuntimeNotices('task', raw.id, raw.notices, raw.status);
+  }
+  const tasks = rawTasks.map((t) => (t.error ? { ...t, error: readableError(t.error) } : t));
   const old = new Map(get().tasks.map((t) => [t.id, t]));
   const before = new Map(get().tasks.map((t) => [t.id, t.status]));
   // the detailed mode shows a project a task is working on: reload it when the task moves on
@@ -191,6 +198,7 @@ export async function addTask(file: File, lyrics: string, mode: string, name: st
   const t = onProgress
     ? await uploadWithProgress<PipelineTask>('/api/tasks', fd, onProgress)
     : await api.post<PipelineTask>('/api/tasks', fd);
+  ingestRuntimeNotices('task', t.id, t.notices, t.status);
   set({ tasks: [t, ...get().tasks.filter((x) => x.id !== t.id)] });
   return t;
 }

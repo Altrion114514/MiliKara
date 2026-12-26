@@ -7,13 +7,12 @@ import { mockApi, renderUI, seedStore } from '@/test/helpers';
 import { useApp } from '@/store/app';
 import { AudioCard } from './AudioCard';
 
-const CONVERTED = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mpeg' });
-
 function server() {
   return mockApi({
-    'POST /api/ncm/convert': () => new Response(CONVERTED, {
+    'POST /api/ncm/convert': () => new Response(new Uint8Array([1, 2, 3]), {
       status: 200,
       headers: {
+        'Content-Type': 'audio/mpeg',
         'Content-Disposition': "attachment; filename*=utf-8''%E6%9F%90%E6%AD%8C%E6%89%8B%20-%20%E6%B5%8B%E8%AF%95.mp3",
         'X-Audio-Duration-Ms': '3000',
         'X-Audio-Sample-Rate': '44100',
@@ -56,7 +55,7 @@ describe('NcmConvertCard', () => {
     const body = api.find('POST', '/api/ncm/convert')[0].body as FormData;
     expect([body.get('format'), body.get('bitrate'), body.get('sample_rate'), body.get('channels')])
       .toEqual(['m4a', '192', '48000', '1']);
-    expect(screen.getByText('某歌手 - 测试.mp3')).toBeInTheDocument();
+    expect(await screen.findByText('某歌手 - 测试.mp3')).toBeInTheDocument();
     expect(screen.getByText('0:03.000')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: '设为原曲' }));

@@ -1,5 +1,6 @@
 import type { MutableRefObject } from 'react';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
+import { ingestRuntimeNotices, interruptRuntimeNoticesForOwner } from '@/lib/runtimeNotices';
 import type { Job } from '@/lib/types';
 
 export const isLiveJob = (j: Job): boolean => j.status === 'queued' || j.status === 'running';
@@ -22,6 +23,7 @@ export async function pollJobWithRetry(initial: Job, opts: PollJobOptions): Prom
     maxErrors = 3,
   } = opts;
   let cur = initial;
+  ingestRuntimeNotices('job', cur.id, cur.notices, cur.status);
   onUpdate(cur);
   let errCount = 0;
 
@@ -32,6 +34,7 @@ export async function pollJobWithRetry(initial: Job, opts: PollJobOptions): Prom
 
     const doneEarly = terminalJobsRef.current.get(cur.id);
     if (doneEarly) {
+      ingestRuntimeNotices('job', doneEarly.id, doneEarly.notices, doneEarly.status);
       cur = doneEarly;
       break;
     }
@@ -39,9 +42,14 @@ export async function pollJobWithRetry(initial: Job, opts: PollJobOptions): Prom
     let next: Job;
     try {
       next = await api.get<Job>(`/api/jobs/${cur.id}`);
+      ingestRuntimeNotices('job', next.id, next.notices, next.status);
       errCount = 0;
     } catch (err) {
       if (!aliveRef.current) return null;
+      if (err instanceof ApiError && err.status === 404) {
+        interruptRuntimeNoticesForOwner('job', cur.id);
+        throw err;
+      }
       errCount += 1;
       if (errCount >= maxErrors) {
         throw err;
@@ -52,6 +60,7 @@ export async function pollJobWithRetry(initial: Job, opts: PollJobOptions): Prom
     if (!aliveRef.current) return null;
     const doneWhileFetching = terminalJobsRef.current.get(cur.id);
     if (doneWhileFetching && isLiveJob(next)) {
+      ingestRuntimeNotices('job', doneWhileFetching.id, doneWhileFetching.notices, doneWhileFetching.status);
       cur = doneWhileFetching;
       break;
     }

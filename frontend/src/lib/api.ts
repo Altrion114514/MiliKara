@@ -3,6 +3,7 @@
 // for the app-wide connection banner.
 
 import { create } from 'zustand';
+import { observeRuntimeNoticesSnapshot } from './runtimeNotices';
 
 export class ApiError extends Error {
   status: number;
@@ -102,6 +103,7 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
     }
   }
   if (!res.ok) throw new ApiError(errorText(res.status, data), res.status);
+  observeRuntimeNoticesSnapshot(data);
   return data as T;
 }
 
@@ -139,7 +141,10 @@ export function uploadWithProgress<T>(url: string, form: FormData, onProgress: (
       markConnection(true);
       let data: any = null;
       try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { data = xhr.responseText; }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(data as T);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        observeRuntimeNoticesSnapshot(data);
+        resolve(data as T);
+      }
       else reject(new ApiError(errorText(xhr.status, data), xhr.status));
     };
     xhr.send(form);

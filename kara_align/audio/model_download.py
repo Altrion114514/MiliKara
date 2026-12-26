@@ -108,9 +108,45 @@ def _remote_size(url: str) -> Optional[int]:
     return None
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
+_REQUIRED_DOWNLOAD_CHECKS_SECTIONS = (
+    "demucs_download_list",
+    "vr_download_list",
+    "mdx_download_list",
+    "mdx_download_vip_list",
+    "mdx23c_download_list",
+    "mdx23c_download_vip_list",
+    "roformer_download_list",
+)
+
+
+def _json_index_looks_valid(path: Path, *, expected_name: Optional[str] = None) -> bool:
+    name = (expected_name or path.name).lower()
+    if not name.endswith(".json"):
+        return True
+    try:
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return False
+        data = json.loads(raw, parse_constant=_reject_json_constant)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if name == "download_checks.json":
+        return all(isinstance(data.get(sec), dict) for sec in _REQUIRED_DOWNLOAD_CHECKS_SECTIONS)
+    if name in ("vr_model_data.json", "mdx_model_data.json"):
+        return all(isinstance(k, str) and bool(k) and isinstance(v, dict) for k, v in data.items())
+    return True
+
+
 def _local_looks_complete(path: Path) -> bool:
-    """Cheap offline sanity check: a truncated zip-format checkpoint (torch.save) has no central
-    directory.  Non-zip files cannot be judged without loading them, so they are trusted."""
+    """Cheap offline sanity check: validate truncated zip checkpoints and JSON index files."""
+    if path.suffix.lower() == ".json":
+        return _json_index_looks_valid(path)
     try:
         with open(path, "rb") as f:
             magic = f.read(4)
@@ -380,10 +416,22 @@ def _download_parallel(url: str, out: Path, part: Path, manifest: Path, sidecar:
         raise RuntimeError(f"下载分离模型 {out.name} 未完成，已保留进度，下次会继续续传")
     if not part.exists() or part.stat().st_size != total:
         raise RuntimeError(f"下载分离模型 {out.name} 文件大小异常，请重试")
+    _commit_downloaded_part(part, out, manifest, sidecar, total)
+    _emit_progress(out.name, total, total)
+    return out
+
+
+def _commit_downloaded_part(
+    part: Path, out: Path, manifest: Path, sidecar: Path, total: Optional[int],
+) -> Path:
+    if out.suffix.lower() == ".json" and not _json_index_looks_valid(part, expected_name=out.name):
+        part.unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
+        raise RuntimeError(f"下载的 JSON 索引文件已损坏或结构无效：{out.name}")
     os.replace(part, out)
     manifest.unlink(missing_ok=True)
-    _store_size(sidecar, total)
-    _emit_progress(out.name, total, total)
+    if total is not None:
+        _store_size(sidecar, total)
     return out
 
 
@@ -401,31 +449,44 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
     in ``<name>.part.json``) and only move into place once complete.
     """
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    from ..project import store
+
+    store.assert_not_bundled_write_target(out.parent, what="分离模型下载目录")
+    store.assert_not_bundled_write_target(out, what="分离模型文件")
     part = out.with_name(out.name + ".part")
     manifest = out.with_name(out.name + ".part.json")
     sidecar = out.with_name(out.name + ".size")
+    store.assert_not_bundled_write_target(part, what="分离模型临时文件")
+    store.assert_not_bundled_write_target(manifest, what="分离模型下载清单")
+    store.assert_not_bundled_write_target(sidecar, what="分离模型大小标记")
+    out.parent.mkdir(parents=True, exist_ok=True)
     cached = _cached_size(sidecar)
     total: Optional[int] = None
 
     if out.exists():
         local = out.stat().st_size
-        if cached is not None and local == cached:
+        local_valid = _local_looks_complete(out)
+        if local_valid and cached is not None and local == cached:
             return out
         remote = _remote_size(url)
         total = remote
         if remote is None:
-            if _local_looks_complete(out):
+            if local_valid:
                 # offline: a usable cached file works without network
                 return out
+            if out.suffix.lower() == ".json":
+                raise RuntimeError(f"离线且本地索引文件已损坏或结构无效：{out.name}")
             # truncated local file and the size could not be checked: resume from its bytes
             if not part.exists() or part.stat().st_size < local:
                 os.replace(out, part)
             else:
                 out.unlink()
-        elif local == remote:
+        elif local_valid and local == remote:
             _store_size(sidecar, remote)
             return out
+        elif not local_valid and out.suffix.lower() == ".json":
+            out.unlink()
+            sidecar.unlink(missing_ok=True)
         elif local < remote:
             if _is_weight_name(out.name):
                 # truncated weight file left by an earlier download: keep its bytes and resume from there
@@ -475,9 +536,12 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
             part.unlink(missing_ok=True)
             have = 0
         if total is not None and have == total and have > 0:
-            os.replace(part, out)
-            _store_size(sidecar, total)
-            return out
+            if out.suffix.lower() == ".json" and not _json_index_looks_valid(part, expected_name=out.name):
+                part.unlink(missing_ok=True)
+                sidecar.unlink(missing_ok=True)
+                have = 0
+            else:
+                return _commit_downloaded_part(part, out, manifest, sidecar, total)
         if not parallel_disabled and total is not None and total - have >= _PARALLEL_MIN_REMAINING:
             # the size became known after the first response (or the earlier probe timed out)
             got = try_parallel(total, have)
@@ -501,9 +565,7 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
                     # the server thinks we are already at the end: ask for the real total next time
                     total = _content_range(response.headers.get("content-range"))[1]
                     if total is not None and have == total:
-                        os.replace(part, out)
-                        _store_size(sidecar, total)
-                        return out
+                        return _commit_downloaded_part(part, out, manifest, sidecar, total)
                     part.unlink(missing_ok=True)
                     total = None
                     raise _RetryDownload("range not satisfiable; restarting download")
@@ -540,11 +602,7 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
                 part.unlink(missing_ok=True)
                 total = None
                 raise _RetryDownload("下载内容大小异常，重新下载")
-            os.replace(part, out)
-            manifest.unlink(missing_ok=True)
-            if total is not None:
-                _store_size(sidecar, total)
-            return out
+            return _commit_downloaded_part(part, out, manifest, sidecar, total)
         except _SwitchToParallel as sw:
             total = sw.total
             continue
@@ -556,9 +614,7 @@ def download_file_resumable(url: str, output_path: str | os.PathLike[str], *,
             now_have = part.stat().st_size if part.exists() else 0
             made_progress = now_have > started
             if total is not None and now_have == total and now_have > 0:
-                os.replace(part, out)
-                _store_size(sidecar, total)
-                return out
+                return _commit_downloaded_part(part, out, manifest, sidecar, total)
             if made_progress:
                 stalled = 0
                 _log(f"下载中断（已保留 {_fmt(now_have)}），继续续传 {out.name}")

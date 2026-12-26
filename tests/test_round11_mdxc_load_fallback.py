@@ -1,0 +1,581 @@
+"""Round 11 regression tests: third-party SystemExit(1) wrapping strong HIP load failures."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import secrets
+import sys
+import textwrap
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from kara_align.align.backends.rocm_process import unreaped_workers
+from kara_align.audio import separation as sep
+from kara_align.audio.io import load_audio, write_wav
+from kara_align.interfaces import Cancelled
+from kara_align.runtime_notices import notice_scope
+from tests.test_gpu_round6_hip_diagnostics import CountingRocmTorch
+
+_CHILD_PATH = Path(sep.__file__).with_name("separation_child.py")
+
+
+def _load_child_harness():
+    src = _CHILD_PATH.read_text(encoding="utf-8")
+    helpers = src.split("_raw_arg = sys.argv[1]")[0] + src[
+        src.index("_ROCM_FAILURE_PROTOCOL =") : src.index("def _verify_binding")
+    ]
+    block = textwrap.dedent(src[src.index("    _ambient_load =") : src.index("    _ambient_sep =")])
+    return helpers, block
+
+
+def _exec_load_block(
+    *,
+    loader,
+    rocm_auto: bool = True,
+    with_ambient: BaseException | None = None,
+    verify_binding_override=None,
+    managed_error_types: set[str] | None = None,
+    use_child_provenance_cls: bool = False,
+    provenance_message: str = "",
+):
+    helpers, block = _load_child_harness()
+    ns: dict = {}
+    exec(helpers, ns)
+    token = secrets.token_hex(16)
+    args = {
+        "model_filename": "dummy.ckpt",
+        "_milikara_separation_protocol": {
+            "request_id": token,
+            "protocol": ns["_ROCM_FAILURE_PROTOCOL"],
+        },
+    }
+    if use_child_provenance_cls:
+        prov_cls = ns["_SeparationProvenanceAbort"]
+
+        def _loader(**_kw):
+            try:
+                raise prov_cls(provenance_message)
+            except RuntimeError:
+                sys.exit(1)
+
+        loader = _loader
+
+    ns.update(
+        _rocm_auto=rocm_auto,
+        args=args,
+        sep=types.SimpleNamespace(load_model=loader),
+        _verify_separator_dirs=lambda _s: None,
+        _resolve_bound_snapshot_file=lambda p, **_kw: p,
+        _verify_binding=verify_binding_override or (lambda *_a, **_kw: None),
+        _BINDING={},
+    )
+    if managed_error_types is not None:
+        ns["_is_managed_error"] = lambda exc: type(exc).__name__ in managed_error_types
+
+    output = io.StringIO()
+    raised: BaseException | None = None
+    rc = 0
+    try:
+        with contextlib.redirect_stdout(output):
+            if with_ambient is not None:
+                try:
+                    raise with_ambient
+                except BaseException:
+                    exec(block, ns)
+            else:
+                exec(block, ns)
+    except BaseException as exc:
+        raised = exc
+        rc = exc.code if isinstance(exc, SystemExit) else 1
+    out = output.getvalue()
+    fact = sep._parse_rocm_failure(out, rc, token, os.getpid())
+    managed = sep._parse_managed_error(out, rc)
+    return raised, rc, out, fact, managed
+
+
+def _make_wrapped_loader(exc_factory, *, exit_code=1, from_none: bool = False):
+    def _loader(**_kw):
+        try:
+            raise exc_factory()
+        except BaseException:
+            if from_none:
+                raise SystemExit(exit_code) from None
+            sys.exit(exit_code)
+
+    return _loader
+
+
+# ---------------------------------------------------------------------------
+# Positive controls: strong HIP/ROCm RuntimeError turned into SystemExit(1)
+# ---------------------------------------------------------------------------
+
+class _FakeOutOfMemoryError(RuntimeError):
+    pass
+
+
+_FakeOutOfMemoryError.__name__ = "OutOfMemoryError"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_cause"),
+    [
+        (
+            lambda: RuntimeError(
+                "CUDA error: unspecified launch failure\nSearch for hipErrorLaunchFailure"
+            ),
+            "transient_launch",
+        ),
+        (
+            lambda: RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB"),
+            "out_of_memory",
+        ),
+        (
+            lambda: _FakeOutOfMemoryError("allocation failed"),
+            "out_of_memory",
+        ),
+        (
+            lambda: RuntimeError("HIP error: context is destroyed"),
+            "context_corruption",
+        ),
+        (
+            lambda: RuntimeError("HIP error: an illegal memory access was encountered"),
+            "context_corruption",
+        ),
+        (
+            lambda: RuntimeError("HIP error: invalid device function"),
+            "gpu_incompatible",
+        ),
+        (
+            lambda: RuntimeError("MIOpen Error: miopenStatusNotImplemented"),
+            "gpu_incompatible",
+        ),
+        (
+            lambda: RuntimeError("MIOpen Error: miopenStatusInternalError"),
+            "gpu_execution_failure",
+        ),
+        (
+            lambda: RuntimeError(
+                "HIP error: hipErrorNotReady\nHIP error: an illegal memory access was encountered"
+            ),
+            "context_corruption",
+        ),
+    ],
+)
+def test_r11_strong_hip_sysexit_reports_gpu_model_load_86(exc_factory, expected_cause):
+    raised, rc, _out, fact, managed = _exec_load_block(
+        loader=_make_wrapped_loader(exc_factory)
+    )
+    assert isinstance(raised, SystemExit)
+    assert rc == sep._ROCM_FAILURE_EXIT == 86
+    assert managed is None
+    assert fact is not None
+    assert fact["kind"] == "rocm_hip_runtime_failure"
+    assert fact["stage"] == "gpu_model_load"
+    assert fact["cause_kind"] == expected_cause
+
+
+def test_r11_explicit_cause_chain_inside_sysexit_reports_86():
+    def _loader(**_kw):
+        try:
+            try:
+                raise RuntimeError("HIP error: context is destroyed")
+            except RuntimeError as cause:
+                raise RuntimeError("transfer failed") from cause
+        except RuntimeError:
+            sys.exit(1)
+
+    _raised, rc, _out, fact, _managed = _exec_load_block(loader=_loader)
+    assert rc == 86
+    assert fact is not None
+    assert fact["stage"] == "gpu_model_load"
+    assert fact["cause_kind"] == "context_corruption"
+
+
+# ---------------------------------------------------------------------------
+# Negative controls: all 10 required non-ROCm / non-fallback categories
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        # 1. Ordinary weights / state_dict errors
+        lambda: RuntimeError("invalid state_dict: missing model weights"),
+        lambda: RuntimeError("Error(s) in loading state_dict for MelBandRoformer: size mismatch"),
+        lambda: RuntimeError("size mismatch for layers.0.weight"),
+        # 2. Missing / corrupt / read errors
+        lambda: FileNotFoundError("missing checkpoint"),
+        lambda: OSError("disk read failed"),
+        lambda: EOFError("unexpected end of checkpoint"),
+        lambda: RuntimeError(
+            "PytorchStreamReader failed reading zip archive: failed finding central directory"
+        ),
+        lambda: RuntimeError("Invalid magic number; corrupt file?"),
+        # 4. Host OOM
+        lambda: MemoryError("host memory exhausted"),
+        lambda: RuntimeError("host out of memory"),
+        lambda: RuntimeError("GPU-backed normalizer: out of memory while allocating host buffer"),
+        # 5. All 6 weak HIP enums + generic host GPU wording
+        lambda: RuntimeError("HIP error: hipErrorNoDevice"),
+        lambda: RuntimeError("HIP error: hipErrorNotReady"),
+        lambda: RuntimeError("HIP error: hipErrorInitializationError"),
+        lambda: RuntimeError("HIP error: hipErrorUnknown"),
+        lambda: RuntimeError("HIP error: hipErrorInsufficientDriver"),
+        lambda: RuntimeError("HIP error: hipErrorNotInitialized"),
+        lambda: RuntimeError("GPU model load failed"),
+    ],
+)
+def test_r11_negative_controls_never_emit_86(exc_factory):
+    raised, rc, out, fact, managed = _exec_load_block(
+        loader=_make_wrapped_loader(exc_factory)
+    )
+    assert isinstance(raised, SystemExit)
+    assert rc == 1
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert fact is None
+    assert managed is None
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2, "error", True])
+def test_r11_plain_sysexit_variants_never_emit_86(exit_code):
+    raised, rc, out, fact, _managed = _exec_load_block(
+        loader=lambda **_kw: sys.exit(exit_code)
+    )
+    assert isinstance(raised, SystemExit)
+    assert rc == exit_code
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert fact is None
+
+
+def test_r11_sysexit_from_none_rejected():
+    _raised, rc, out, fact, _managed = _exec_load_block(
+        loader=_make_wrapped_loader(
+            lambda: RuntimeError("HIP error: context is destroyed"),
+            from_none=True,
+        )
+    )
+    assert rc == 1
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert fact is None
+
+
+def test_r11_ambient_and_historical_hip_exceptions_rejected():
+    # Outer active HIP exception + inner plain sys.exit(1)
+    _r1, rc1, out1, fact1, _ = _exec_load_block(
+        loader=lambda **_kw: sys.exit(1),
+        with_ambient=RuntimeError("HIP error: context is destroyed"),
+    )
+    assert rc1 == 1 and fact1 is None and sep._ROCM_FAILURE_MARKER not in out1
+
+    # Outer active HIP exception + inner ordinary weights error -> sys.exit(1)
+    _r2, rc2, out2, fact2, _ = _exec_load_block(
+        loader=_make_wrapped_loader(
+            lambda: RuntimeError("invalid state_dict: missing model weights")
+        ),
+        with_ambient=RuntimeError("HIP error: context is destroyed"),
+    )
+    assert rc2 == 1 and fact2 is None and sep._ROCM_FAILURE_MARKER not in out2
+
+    # Manually attached unraised historical HIP exception
+    def _unraised_ctx(**_kw):
+        se = SystemExit(1)
+        se.__context__ = RuntimeError("HIP error: context is destroyed")
+        raise se
+
+    _r3, rc3, out3, fact3, _ = _exec_load_block(loader=_unraised_ctx)
+    assert rc3 == 1 and fact3 is None and sep._ROCM_FAILURE_MARKER not in out3
+
+    # Previously caught (sibling frame) HIP exception manually attached
+    def _raised_earlier_outside_callee(**_kw):
+        stale = None
+        try:
+            raise RuntimeError("HIP error: context is destroyed")
+        except RuntimeError as e:
+            stale = e
+        se = SystemExit(1)
+        se.__context__ = stale
+        raise se
+
+    # Note: _raised_earlier_outside_callee IS a callee frame, so test a true
+    # sibling/outside-callee traceback created before calling load_model.
+    stale_holder: list[BaseException] = []
+    try:
+        raise RuntimeError("HIP error: context is destroyed")
+    except RuntimeError as old_exc:
+        stale_holder.append(old_exc)
+
+    def _attach_outer_stale(**_kw):
+        se = SystemExit(1)
+        se.__context__ = stale_holder[0]
+        raise se
+
+    _r4, rc4, out4, fact4, _ = _exec_load_block(loader=_attach_outer_stale)
+    assert rc4 == 1 and fact4 is None and sep._ROCM_FAILURE_MARKER not in out4
+
+    # Implicit __context__ chain where inner ordinary weights error hides earlier HIP
+    def _implicit_override(**_kw):
+        try:
+            try:
+                raise RuntimeError("HIP error: context is destroyed")
+            except RuntimeError:
+                raise RuntimeError("invalid state_dict: missing model weights")
+        except RuntimeError:
+            sys.exit(1)
+
+    _r5, rc5, out5, fact5, _ = _exec_load_block(loader=_implicit_override)
+    assert rc5 == 1 and fact5 is None and sep._ROCM_FAILURE_MARKER not in out5
+
+
+def test_r11_post_load_sysexit_not_treated_as_load_failure():
+    def _post_load_exit(*_a, **_kw):
+        try:
+            raise RuntimeError("CUDA error: unspecified launch failure")
+        except RuntimeError:
+            sys.exit(1)
+
+    _raised, rc, out, fact, _managed = _exec_load_block(
+        loader=lambda **_kw: None,
+        verify_binding_override=_post_load_exit,
+    )
+    assert rc == 1
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert fact is None
+
+
+@pytest.mark.parametrize("cancel_exc", [Cancelled("user cancelled"), KeyboardInterrupt()])
+def test_r11_user_cancellation_preserved(cancel_exc):
+    raised, rc, out, fact, _managed = _exec_load_block(
+        loader=lambda **_kw: (_ for _ in ()).throw(cancel_exc)
+    )
+    assert type(raised) is type(cancel_exc)
+    assert rc != 86
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert fact is None
+
+
+@pytest.mark.parametrize(
+    "err_name",
+    ["WorkerAdmissionBlocked", "WorkerSpawnCleanupError", "WorkerJobUnavailable"],
+)
+def test_r11_managed_worker_error_in_sysexit_emits_87_not_86(err_name):
+    cls = type(err_name, (RuntimeError,), {"reason_code": "windows_job_unavailable", "stage": "assign"})
+    _raised, rc, out, fact, managed = _exec_load_block(
+        loader=_make_wrapped_loader(lambda: cls("HIP error: context is destroyed")),
+        managed_error_types={err_name},
+    )
+    assert rc == 87
+    assert fact is None
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert managed is not None
+
+
+def test_r11_provenance_abort_with_hip_text_never_emits_86():
+    _raised, rc, out, fact, _managed = _exec_load_block(
+        loader=lambda **_kw: None,
+        use_child_provenance_cls=True,
+        provenance_message="HIP error: context is destroyed",
+    )
+    assert rc == 1
+    assert fact is None
+    assert sep._ROCM_FAILURE_MARKER not in out
+
+
+def test_r11_non_rocm_nvidia_never_emits_86():
+    raised, rc, out, fact, _managed = _exec_load_block(
+        loader=_make_wrapped_loader(
+            lambda: RuntimeError(
+                "CUDA error: unspecified launch failure\nSearch for hipErrorLaunchFailure"
+            )
+        ),
+        rocm_auto=False,
+    )
+    assert isinstance(raised, SystemExit)
+    assert rc == 1
+    assert fact is None
+    assert sep._ROCM_FAILURE_MARKER not in out
+
+
+# ---------------------------------------------------------------------------
+# End-to-end parent + real separation_child.py subprocess integration test
+# ---------------------------------------------------------------------------
+
+def _write_fake_sep_pkg(pkg_root: Path) -> None:
+    sep_dir = pkg_root / "audio_separator" / "separator"
+    sep_dir.mkdir(parents=True)
+    (pkg_root / "audio_separator" / "__init__.py").write_text("", encoding="utf-8")
+    (sep_dir / "__init__.py").write_text(
+        textwrap.dedent(
+            """
+            import json, os, sys
+            from pathlib import Path
+
+            class Separator:
+                def __init__(self, output_dir, output_format="WAV", sample_rate=44100,
+                             normalization_threshold=0.9, model_file_dir=None):
+                    self.output_dir = output_dir
+                    self.model_file_dir = model_file_dir
+                    self.model_instance = None
+
+                def load_model(self, model_filename):
+                    mode = os.environ.get("FAKE_MDXC_MODE", "")
+                    is_cpu = os.environ.get("HIP_VISIBLE_DEVICES", None) == ""
+                    if not is_cpu:
+                        try:
+                            if mode == "hip":
+                                raise RuntimeError(
+                                    "CUDA error: unspecified launch failure\\nSearch for hipErrorLaunchFailure"
+                                )
+                            if mode == "host":
+                                raise RuntimeError("invalid state_dict: missing model weights")
+                            if mode == "provenance":
+                                raise RuntimeError("dummy")
+                        except RuntimeError:
+                            print(
+                                "An error occurred while loading the model file. "
+                                "Please try deleting the model file and re-download it.",
+                                file=sys.stderr, flush=True,
+                            )
+                            sys.exit(1)
+                    self.model_instance = type("M", (), {"model_path": str(Path(self.model_file_dir) / model_filename)})()
+
+                def separate(self, audio_path):
+                    out = Path(self.output_dir)
+                    out.mkdir(parents=True, exist_ok=True)
+                    raw = Path(audio_path).read_bytes()
+                    v = out / "song_(Vocals)_m.wav"
+                    i = out / "song_(Instrumental)_m.wav"
+                    v.write_bytes(raw)
+                    i.write_bytes(raw)
+                    return [str(v), str(i)]
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_fake_torch_site(pkg_root: Path) -> None:
+    (pkg_root / "torch.py").write_text(
+        textwrap.dedent(
+            """
+            import os, types
+            version = types.SimpleNamespace(hip="7.17.26434", cuda=None)
+            def _avail():
+                return os.environ.get("HIP_VISIBLE_DEVICES", None) != ""
+            class _Cuda:
+                @staticmethod
+                def is_available():
+                    return _avail()
+                @staticmethod
+                def device_count():
+                    return 1 if _avail() else 0
+                @staticmethod
+                def get_device_properties(_i):
+                    return types.SimpleNamespace(is_integrated=False, total_memory=16 * 1024**3)
+                @staticmethod
+                def set_device(_d):
+                    return None
+            cuda = _Cuda()
+            backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+            def device(x, idx=None):
+                return (x, idx) if idx is not None else x
+            def ones(*a, **k):
+                class _T:
+                    def __matmul__(self, o):
+                        return self
+                    def sum(self):
+                        return 64 ** 3
+                return _T()
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_r11_e2e_parent_child_sysexit_hip_triggers_single_isolated_cpu_fallback(tmp_path, monkeypatch):
+    fake_site = tmp_path / "fake_site"
+    _write_fake_sep_pkg(fake_site)
+    _write_fake_torch_site(fake_site)
+
+    model_dir = tmp_path / "models" / "separation"
+    model_dir.mkdir(parents=True)
+    preset = sep.get_preset("melband-roformer")
+    yaml_name = Path(preset.model_filename).with_suffix(".yaml").name
+    checks = {sec: {} for sec in sep._REQUIRED_DOWNLOAD_CHECKS_SECTIONS}
+    checks["roformer_download_list"]["melband"] = {preset.model_filename: "x", yaml_name: "y"}
+    (model_dir / "download_checks.json").write_text(json.dumps(checks), encoding="utf-8")
+    (model_dir / preset.model_filename).write_bytes(b"MOCK-CKPT-DATA")
+    (model_dir / yaml_name).write_text("fake: true\n", encoding="utf-8")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    src = tmp_path / "input.wav"
+    write_wav(src, np.zeros((2, 4410), np.float32), 44100, subtype="FLOAT")
+
+    repo_root = Path(sep.__file__).resolve().parents[2]
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(home))
+    monkeypatch.setenv("KARA_ALIGN_MODELS", str(tmp_path / "models"))
+    monkeypatch.setenv("KARA_ALIGN_BUNDLED_MODELS", str(tmp_path / "no_bundled"))
+    monkeypatch.setattr("kara_align.gpu._card_runs", lambda _i: True)
+    monkeypatch.setattr(sep, "ensure_available", lambda: sys.executable)
+    orig_env = sep._child_env
+
+    def _patched_env(*, cpu_only=False):
+        env = orig_env(cpu_only=cpu_only)
+        env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{repo_root}"
+        env["FAKE_MDXC_MODE"] = "hip"
+        return env
+
+    monkeypatch.setattr(sep, "_child_env", _patched_env)
+
+    # 1. Positive E2E: GPU child hits RuntimeError -> SystemExit(1) -> reports 86 -> single CPU fallback
+    runs: list[tuple[str, int, int]] = []
+    orig_sup = sep._supervise_child
+
+    def _tap(*a, **kw):
+        run = orig_sup(*a, **kw)
+        runs.append((run.role, run.returncode, run.execution_pid))
+        return run
+
+    monkeypatch.setattr(sep, "_supervise_child", _tap)
+
+    notes: list[dict] = []
+    with notice_scope(notes.append):
+        out = sep.separate(src, tmp_path / "out_hip", "melband-roformer", device="auto", python=sys.executable)
+
+    assert len(runs) == 2
+    assert [r[0] for r in runs] == ["rocm_auto", "cpu_fallback"]
+    assert [r[1] for r in runs] == [86, 0]
+    assert runs[0][2] != runs[1][2]
+    assert [n["state"] for n in notes] == ["pending", "active", "resolved"]
+    assert notes[-1]["meta"]["trigger_stage"] == "gpu_model_load"
+    assert notes[-1]["meta"]["cause_kind"] == "transient_launch"
+    assert notes[-1]["meta"]["reused_failed_process"] is False
+    assert notes[-1]["meta"]["cleanup_confirmed"] is True
+    assert Path(out.vocals_path).is_file() and Path(out.instrumental_path).is_file()
+    assert unreaped_workers() == {}
+
+    # 2. Negative E2E: ordinary weights error -> rc=1 -> zero CPU fallback, no notices
+    def _patched_host_env(*, cpu_only=False):
+        env = orig_env(cpu_only=cpu_only)
+        env["PYTHONPATH"] = f"{fake_site}{os.pathsep}{repo_root}"
+        env["FAKE_MDXC_MODE"] = "host"
+        return env
+
+    monkeypatch.setattr(sep, "_child_env", _patched_host_env)
+    runs.clear()
+    notes_host: list[dict] = []
+    with pytest.raises(sep.SeparationError, match="退出码 1"):
+        with notice_scope(notes_host.append):
+            sep.separate(src, tmp_path / "out_host", "melband-roformer", device="auto", python=sys.executable)
+
+    assert len(runs) == 1
+    assert runs[0][0] == "rocm_auto" and runs[0][1] == 1
+    assert notes_host == []
+    assert unreaped_workers() == {}

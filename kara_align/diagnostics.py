@@ -31,9 +31,13 @@ _configured: Optional[Path] = None
 
 
 def log_path() -> Path:
-    from .project.store import home_dir
+    from .project import store
 
-    return home_dir() / "logs" / LOG_NAME
+    p = store.home_dir() / "logs" / LOG_NAME
+    bundled_root = store._bundled_models_root_raw()
+    if bundled_root is not None and (store.is_bundled_models_path(p) or store._paths_overlap(p, bundled_root)):
+        p = store._safe_fallback_home(bundled_root) / "logs" / LOG_NAME
+    return p
 
 
 def setup_logging() -> Optional[Path]:
@@ -41,11 +45,14 @@ def setup_logging() -> Optional[Path]:
     global _configured
     if _configured is not None:
         return _configured
+    from .project import store
+
     path = log_path()
     try:
+        store.assert_not_bundled_write_target(path, what="日志文件")
         path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     for name in ("kara_align", "uvicorn.error"):
@@ -212,23 +219,105 @@ def _tail(path: Path, lines: int) -> str:
 
 
 def _torch() -> str:
+    # A HIP launch failure can poison the current process even when Python
+    # caught the first exception.  Diagnostics must not probe the driver again
+    # in that process: some HIP queries themselves execute runtime work or can
+    # turn a report request into a second native fault.  The recovery state is
+    # process-local, so reading it is both sufficient and safe.
     try:
-        import torch
+        from .align.backends.rocm_recovery import (
+            rocm_failure_state,
+            rocm_process_requires_recovery,
+        )
+
+        if rocm_process_requires_recovery():
+            state = rocm_failure_state()
+            device = getattr(state, "device", None) or "未知设备"
+            return f"ROCm（本进程已隔离；{device} 故障后跳过显卡查询）"
+    except Exception as exc:
+        try:
+            from . import gpu as gpu_runtime
+        except Exception:
+            gpu_runtime = None
+        if gpu_runtime is not None and gpu_runtime._is_managed_worker_failure(exc):
+            raise
+        # Diagnostics must remain best-effort even when the recovery helper is
+        # unavailable (for example in an isolated installation).
+    try:
+        from . import gpu
     except Exception:
         return "未安装"
-    parts = [torch.__version__]
-    try:
-        if torch.cuda.is_available():
-            from .gpu import describe
 
-            parts.append(describe(torch))
-        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            parts.append("MPS")
-        else:
-            parts.append("CPU")
-    except Exception as e:
-        parts.append(f"（检测显卡出错：{e}）")
-    return " · ".join(parts)
+    # The initial breaker read above is a cheap fast path.  The actual import
+    # and all queries run under the same parent-ROCm execution lock as gpu.py,
+    # with a second breaker check inside that lock.  A first strong HIP fault
+    # is registered here and raised as the typed selection failure; it must
+    # never become the generic "检测显卡出错" text while the PID stays usable.
+    try:
+        ambient = sys.exc_info()[1]
+        with gpu._rocm_parent_query_guard():
+            try:
+                import torch
+            except Exception as exc:
+                if gpu._is_managed_worker_failure(exc):
+                    raise
+                if gpu._has_rocm_diagnostic_identity(exc):
+                    gpu._stop_for_parent_rocm_failure(
+                        exc, stage="torch_import", device="", ambient_exc=ambient,
+                    )
+                if isinstance(exc, ImportError):
+                    return "未安装"
+                return f"导入失败（{type(exc).__name__}: {exc}）"
+        rocm = gpu.is_rocm(torch)
+        parts = [torch.__version__]
+        available = False
+        try:
+            if rocm:
+                with gpu._rocm_parent_query_guard():
+                    ambient = sys.exc_info()[1]
+                    try:
+                        available = bool(torch.cuda.is_available())
+                    except Exception as exc:
+                        if gpu._is_managed_worker_failure(exc):
+                            raise
+                        gpu._stop_for_parent_rocm_failure(
+                            exc, stage="availability", device="", ambient_exc=ambient,
+                        )
+                        raise
+            else:
+                available = bool(torch.cuda.is_available())
+            if available:
+                # describe() acquires _rocm_parent_query_guard() internally for
+                # candidate collection/device naming while releasing it across
+                # child _card_runs() probes.
+                parts.append(gpu.describe(torch))
+            elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+                parts.append("MPS")
+            else:
+                parts.append("CPU")
+        except gpu.GpuDeviceSelectionFailure:
+            raise
+        except Exception as exc:
+            if gpu._is_managed_worker_failure(exc):
+                raise
+            if rocm:
+                gpu._stop_for_parent_rocm_failure(
+                    exc, stage="availability", device="", ambient_exc=ambient,
+                )
+            parts.append(f"（检测显卡出错：{exc}）")
+        return " · ".join(parts)
+    except gpu.GpuDeviceSelectionFailure as exc:
+        if getattr(exc, "stage", None) == "process_breaker":
+            device = "未知设备"
+            try:
+                from .align.backends.rocm_recovery import rocm_failure_state
+
+                state = rocm_failure_state()
+                device = getattr(state, "device", None) or "未知设备"
+            except Exception:
+                pass
+            return f"ROCm（本进程已隔离；{device} 故障后跳过显卡查询）"
+        raise
 
 
 def _ffmpeg() -> str:
@@ -256,6 +345,22 @@ def _encoder() -> str:
         return f"?（{e}）"
 
 
+def _safe_torch_summary() -> str:
+    try:
+        return _torch()
+    except Exception as exc:
+        try:
+            from . import gpu
+
+            if isinstance(exc, gpu.GpuDeviceSelectionFailure):
+                return f"ROCm（本进程已隔离；首次诊断探测遇到强 GPU 故障：{exc}）"
+            if gpu._is_managed_worker_failure(exc):
+                return f"GPU 诊断受阻（受管子进程异常：{exc}）"
+        except Exception:
+            pass
+        return f"检测失败（{type(exc).__name__}: {exc}）"
+
+
 def report(task: Optional[dict] = None, job: Optional[dict] = None) -> str:
     from . import settings as app_settings
     from . import updates
@@ -265,9 +370,10 @@ def report(task: Optional[dict] = None, job: Optional[dict] = None) -> str:
         f"版本：{__version__}（{'离线版' if updates.portable_root() else '源码安装'}）",
         f"系统：{platform.platform()} · {platform.machine()}",
         f"Python：{platform.python_version()} · {sys.executable}",
-        f"torch：{_torch()}",
+        f"torch：{_safe_torch_summary()}",
         f"ffmpeg：{_ffmpeg()}",
         f"视频编码：{_encoder()}",
+        "详细作业：仅运行期内存保留（完成后约 1 小时内可查，服务重启不恢复历史）",
     ]
     try:
         s = app_settings.load()

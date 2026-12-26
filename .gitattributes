@@ -1,1 +1,5 @@
 *.bat text eol=crlf
+frontend/index.html text eol=lf
+kara_align/web/static/index.html text eol=lf
+kara_align/web/static/assets/*.js text eol=lf
+kara_align/web/static/assets/*.css text eol=lf

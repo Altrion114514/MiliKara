@@ -266,7 +266,13 @@ _lock = threading.Lock()
 
 
 def settings_path():
-    return home_dir() / "settings.json"
+    from .project import store
+
+    p = store.home_dir() / "settings.json"
+    bundled_root = store._bundled_models_root_raw()
+    if bundled_root is not None and (store.is_bundled_models_path(p) or store._paths_overlap(p, bundled_root)):
+        p = store._safe_fallback_home(bundled_root) / "settings.json"
+    return p
 
 
 def load() -> AppSettings:
@@ -285,9 +291,12 @@ def load() -> AppSettings:
 
 
 def _set_aside(p) -> None:
+    from .project import store
+
     try:  # a new name each time: an earlier broken copy is never overwritten
+        store.assert_not_bundled_write_target(p, what="配置文件")
         p.replace(timestamped(p))
-    except OSError:
+    except (OSError, RuntimeError):
         pass
 
 
@@ -330,7 +339,10 @@ def _drop(data: Any, loc: tuple) -> bool:
 
 
 def save(s: AppSettings) -> None:
+    from .project import store
+
     p = settings_path()
+    store.assert_not_bundled_write_target(p, what="配置文件")
     atomic_write_text(p, json.dumps(s.model_dump(mode="json"), ensure_ascii=False, indent=2))
     try:
         os.chmod(p, 0o600)

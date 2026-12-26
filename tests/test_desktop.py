@@ -58,12 +58,20 @@ def test_dual_layer_models_readonly_bundled_and_writable_user(tmp_path, monkeypa
 
     # Populate fake bundled default models
     b_align = bundled / "alignment" / "models--NextFire--mms-300m-ForcedAligner-karaoke-ja-Latn"
-    b_align.mkdir(parents=True)
-    (b_align / "marker").write_bytes(b"a" * 100)
+    b_align_snap = b_align / "snapshots" / "rev1"
+    b_align_snap.mkdir(parents=True)
+    (b_align_snap / "config.json").write_text("{}", encoding="utf-8")
+    (b_align_snap / "vocab.json").write_text("{}", encoding="utf-8")
+    (b_align_snap / "model.safetensors").write_bytes(b"a" * 100)
 
     b_sep = bundled / "separation"
     b_sep.mkdir(parents=True)
-    (b_sep / "download_checks.json").write_text('{"roformer_download_list":{}}', encoding="utf-8")
+    (b_sep / "download_checks.json").write_text(
+        '{"demucs_download_list":{},"vr_download_list":{},"mdx_download_list":{},'
+        '"mdx_download_vip_list":{},"mdx23c_download_list":{},"mdx23c_download_vip_list":{},'
+        '"roformer_download_list":{"MelBand":{"model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt":"x"}}}',
+        encoding="utf-8",
+    )
     (b_sep / "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt").write_bytes(b"m" * 256)
     (b_sep / "model_mel_band_roformer_ep_3005_sdr_11.4360.yaml").write_text("cfg: 1\n", encoding="utf-8")
 

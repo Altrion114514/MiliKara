@@ -240,7 +240,18 @@ fn supervise_backend(
         };
         let pid = child.id();
         #[cfg(windows)]
-        assign_child_to_job(state.job_handle, &child);
+        if !assign_child_to_job(state.job_handle, &child) {
+            let msg = format!(
+                "[MiliKara] Warning: failed to assign backend child process (pid={pid}) to Windows Job object; child cleanup on crash may be incomplete."
+            );
+            eprintln!("{msg}");
+            if let Ok(mut buf) = log_tail.lock() {
+                if buf.len() >= 60 {
+                    buf.pop_front();
+                }
+                buf.push_back(msg);
+            }
+        }
         *state.child_pid.lock().unwrap() = Some(pid);
 
         let url = format!("http://127.0.0.1:{port}/");
@@ -349,16 +360,66 @@ fn python_in(root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn norm_lexical(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut s = resolved.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s = s.to_lowercase();
+    }
+    PathBuf::from(s)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let na = norm_lexical(a);
+    let nb = norm_lexical(b);
+    na == nb || na.starts_with(&nb) || nb.starts_with(&na)
+}
+
 fn read_install_mode(root: &Path) -> &'static str {
     let marker = root.join("install-mode.json");
-    if let Ok(raw) = fs::read_to_string(marker) {
-        if let Ok(parsed) = serde_json::from_str::<VersionFile>(&raw) {
-            if parsed.install_mode.eq_ignore_ascii_case("installed") {
-                return "installed";
+    match fs::read_to_string(&marker) {
+        Ok(raw) => match serde_json::from_str::<VersionFile>(&raw) {
+            Ok(parsed) => {
+                if parsed.install_mode.eq_ignore_ascii_case("installed") {
+                    "installed"
+                } else if parsed.install_mode.eq_ignore_ascii_case("portable") {
+                    "portable"
+                } else {
+                    eprintln!(
+                        "[MiliKara] Warning: unrecognized install_mode {:?} in {}; treating bundled models as read-only.",
+                        parsed.install_mode,
+                        marker.display()
+                    );
+                    "installed"
+                }
             }
+            Err(err) => {
+                eprintln!(
+                    "[MiliKara] Warning: failed to parse {} ({err}); treating bundled models as read-only.",
+                    marker.display()
+                );
+                "installed"
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "portable",
+        Err(err) => {
+            eprintln!(
+                "[MiliKara] Warning: failed to read {} ({err}); treating bundled models as read-only.",
+                marker.display()
+            );
+            "installed"
         }
     }
-    "portable"
 }
 
 fn user_home_dir() -> PathBuf {
@@ -504,12 +565,46 @@ fn spawn_python(
         .env("FONTCONFIG_FILE", fontconfig)
         .env("PATH", enriched_system_path(&ffmpeg_dir));
 
+    cmd.env_remove("AUDIO_SEPARATOR_MODEL_DIR");
     if rt.install_mode == "installed" {
-        cmd.env("KARA_ALIGN_BUNDLED_MODELS", rt.root.join("models"));
-        if env::var_os("KARA_ALIGN_MODELS").is_none() {
-            cmd.env("KARA_ALIGN_MODELS", home.join("models"));
+        let bundled_models = rt.root.join("models");
+        cmd.env("KARA_ALIGN_BUNDLED_MODELS", &bundled_models);
+        let safe_home = if paths_overlap(&home, &bundled_models) {
+            let fallback_user = user_home_dir().join(".kara_align");
+            let chosen = if paths_overlap(&fallback_user, &bundled_models) {
+                env::temp_dir().join("milikara-home")
+            } else {
+                fallback_user
+            };
+            eprintln!(
+                "[MiliKara] Warning: KARA_ALIGN_HOME {} overlaps bundled models {}; redirecting to {}.",
+                home.display(),
+                bundled_models.display(),
+                chosen.display()
+            );
+            cmd.env("KARA_ALIGN_HOME", &chosen);
+            chosen
+        } else {
+            home.clone()
+        };
+        let models_override = env::var_os("KARA_ALIGN_MODELS").map(PathBuf::from);
+        match models_override {
+            Some(ref m) if !m.as_os_str().is_empty() && !paths_overlap(m, &bundled_models) => {}
+            Some(ref m) if !m.as_os_str().is_empty() => {
+                let target = safe_home.join("models");
+                eprintln!(
+                    "[MiliKara] Warning: KARA_ALIGN_MODELS {} overlaps bundled models {}; redirecting to {}.",
+                    m.display(),
+                    bundled_models.display(),
+                    target.display()
+                );
+                cmd.env("KARA_ALIGN_MODELS", target);
+            }
+            _ => {
+                cmd.env("KARA_ALIGN_MODELS", safe_home.join("models"));
+            }
         }
-        if let Some(overlay_site) = active_overlay_site_packages(&home, &rt.root) {
+        if let Some(overlay_site) = active_overlay_site_packages(&safe_home, &rt.root) {
             cmd.env("PYTHONPATH", overlay_site);
         } else {
             cmd.env_remove("PYTHONPATH");
@@ -722,6 +817,8 @@ mod win_job {
             info_len: u32,
         ) -> i32;
         pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
     }
 }
 
@@ -730,6 +827,10 @@ fn create_kill_on_close_job() -> usize {
     unsafe {
         let job = win_job::CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
+            eprintln!(
+                "[MiliKara] Warning: CreateJobObjectW failed (win32 error={})",
+                win_job::GetLastError()
+            );
             return 0;
         }
         let mut info: win_job::JobObjectExtendedLimitInformation = std::mem::zeroed();
@@ -741,6 +842,9 @@ fn create_kill_on_close_job() -> usize {
             std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>() as u32,
         );
         if ok == 0 {
+            let err = win_job::GetLastError();
+            let _ = win_job::CloseHandle(job);
+            eprintln!("[MiliKara] Warning: SetInformationJobObject failed (win32 error={err})");
             return 0;
         }
         job as usize
@@ -748,12 +852,21 @@ fn create_kill_on_close_job() -> usize {
 }
 
 #[cfg(windows)]
-fn assign_child_to_job(job_handle: usize, child: &Child) {
+fn assign_child_to_job(job_handle: usize, child: &Child) -> bool {
     use std::os::windows::io::AsRawHandle;
     if job_handle == 0 {
-        return;
+        return false;
     }
     unsafe {
-        let _ = win_job::AssignProcessToJobObject(job_handle as *mut _, child.as_raw_handle() as *mut _);
+        let ok = win_job::AssignProcessToJobObject(job_handle as *mut _, child.as_raw_handle() as *mut _);
+        if ok == 0 {
+            eprintln!(
+                "[MiliKara] Warning: AssignProcessToJobObject failed for pid={} (win32 error={})",
+                child.id(),
+                win_job::GetLastError()
+            );
+            return false;
+        }
+        true
     }
 }

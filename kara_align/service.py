@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from .interfaces import CancelToken, Emission
+from .interfaces import CancelToken, Cancelled, Emission
 from .models import (
     AiRoundtrip, AlignConfig, AlignmentResult, AudioAsset, AudioSource, Issue, Line, LineAnchor, LyricsDoc,
     LyricsLink, BackgroundAsset, MixSettings, Project, SourceSnapshot, UnitTiming, VideoAsset, new_id,
@@ -2603,6 +2603,9 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
         raise ServiceError("请先上传原曲")
     if not store.is_sha256(orig.sha256):
         raise ServiceError("原曲的内容校验值无效，请重新上传原曲")
+    from .align.backends.rocm_process import _assert_spawn_admitted
+
+    _assert_spawn_admitted()
     src = asset_path(h, orig)
     root = store.cache_dir("separation")
     # the folder name is a hash (never built from user input); it is removed below, so it must be in the cache
@@ -2611,6 +2614,7 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
         raise ServiceError("分离缓存路径无效")
     if out_dir.exists():
         shutil.rmtree(out_dir)  # never trust a possibly partial earlier run
+    _assert_spawn_admitted()
     out_dir.mkdir(parents=True)
     try:
         result = separate(src, out_dir, preset, cancel=cancel, progress=progress, device=device,
@@ -2793,14 +2797,15 @@ def preview_separation_ranges(
 
     original, normalized = _validate_range_items(h, items, device)
     vocals, instrumental = require_stems(h, "局部二次分离")
+    from .align.backends.rocm_process import _assert_spawn_admitted
+
+    _assert_spawn_admitted()
     assets = {asset.role: asset for asset in h.project.audio}
     sources: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
     _, project_root = _range_preview_roots(h)
-    project_root.mkdir(parents=True, exist_ok=True)
-    _prune_range_previews(project_root)
     preview_id = uuid.uuid4().hex
     preview_dir = _range_preview_dir(h, preview_id)
-    preview_dir.mkdir(parents=True, exist_ok=False)
+    preview_created = False
     complete = False
     try:
         sr, num_samples = original.sample_rate, original.num_samples
@@ -2811,6 +2816,12 @@ def preview_separation_ranges(
             source_asset = assets[item["source"]]
             if item["source"] not in sources:
                 sources[item["source"]] = _timeline_audio(h, source_asset, sr, num_samples)
+            _assert_spawn_admitted()
+            if not preview_created:
+                project_root.mkdir(parents=True, exist_ok=True)
+                _prune_range_previews(project_root)
+                preview_dir.mkdir(parents=True, exist_ok=False)
+                preview_created = True
             source_audio, (available_start, available_end) = sources[item["source"]]
             start_sample = int(round(item["start_ms"] * sr / 1000))
             end_sample = int(round(item["end_ms"] * sr / 1000))
@@ -2852,6 +2863,8 @@ def preview_separation_ranges(
                 if Path(result_path).exists():
                     Path(result_path).unlink()
             shutil.rmtree(row_dir / "raw", ignore_errors=True)
+            shutil.rmtree(row_dir / ".separation-attempts", ignore_errors=True)
+            (row_dir / "input.wav").unlink(missing_ok=True)
             input_path.unlink(missing_ok=True)
             rows.append({
                 **item, **{f"{role}_file": name for role, name in raw_files.items()},
@@ -3271,6 +3284,203 @@ def _load_for_backend(h: ProjectHandle, asset: AudioAsset, sr: int) -> np.ndarra
     return data[0]
 
 
+def _backend_execution_evidence(backend) -> Optional[dict[str, Any]]:
+    """Detached, JSON-safe runtime facts when the backend exposes them."""
+    getter = getattr(backend, "execution_evidence", None)
+    if not callable(getter):
+        return None
+    try:
+        raw = getter()
+        if not isinstance(raw, dict):
+            return None
+        safe = json.loads(json.dumps(raw, ensure_ascii=False, allow_nan=False))
+    except (Cancelled, KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        return None
+    return safe if isinstance(safe, dict) else None
+
+
+def _publish_fallback_preparation_failure(backend, exc: BaseException) -> None:
+    """Let a backend turn a confirmed GPU failure during metadata setup into a terminal notice.
+
+    Metadata-only reads stay observational.  A business execution calls this
+    only after it has entered its real execution path and caught the typed
+    preparation failure, so the user still sees why the independent CPU worker
+    could not be prepared.  The backend enforces the pending-GPU-failure
+    precondition and idempotence.
+    """
+    from .align.backends.rocm_fallback import CpuFallbackError
+
+    if backend is None or not (
+        isinstance(exc, CpuFallbackError)
+        or getattr(exc, "rocm_recoverable", False) is True
+    ):
+        return
+    publisher = getattr(backend, "publish_cpu_fallback_metadata_failure", None)
+    if callable(publisher):
+        publisher(exc)
+
+
+def _cache_execution_record(info, evidence: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Adapt backend execution facts to the cache's descriptive schema-1 receipt."""
+    if not isinstance(evidence, dict) or evidence.get("gpu_recovery_pending") is True:
+        return None
+
+    def canonical_device(value: Any) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        label = value.strip().lower()
+        if label == "mps:0":
+            return "mps"
+        return label or None
+
+    def known_single_device(value: Optional[str]) -> bool:
+        if value in {"cpu", "mps", "cuda"}:
+            return True
+        if not value:
+            return False
+        return bool(re.fullmatch(r"cuda:[0-9]+", value, re.ASCII)) and int(value[5:]) <= (1 << 63) - 1
+
+    def device_sequence(value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            return []
+        devices: list[str] = []
+        for item in value:
+            label = canonical_device(item)
+            if label is None or label == "mixed" or not known_single_device(label):
+                return []
+            if not devices or devices[-1] != label:
+                devices.append(label)
+        return devices
+
+    requested = evidence.get("requested_device")
+    if not isinstance(requested, str) or not requested.strip():
+        requested = (info.extra or {}).get("device")
+    if not isinstance(requested, str) or not requested.strip():
+        requested = "unknown"
+    requested = canonical_device(requested) or "unknown"
+    declared = canonical_device(evidence.get("actual_device"))
+    effective = declared
+    if effective is None:
+        effective = canonical_device(evidence.get("effective_device"))
+    raw_devices = evidence.get("actual_devices")
+    has_device_facts = raw_devices is not None
+    actual_devices = device_sequence(raw_devices) if has_device_facts else []
+    if has_device_facts and not actual_devices:
+        # An explicit but malformed execution sequence cannot verify or
+        # describe a run.  It is not the same thing as the legacy single-
+        # device evidence, which legitimately omits ``actual_devices``.
+        effective = None
+    elif actual_devices:
+        spans_devices = len(set(actual_devices)) > 1
+        if declared == "mixed" and not spans_devices:
+            effective = None
+        elif declared not in (None, "mixed") and (
+            not known_single_device(declared)
+            or spans_devices
+            or actual_devices != [declared]
+        ):
+            effective = None
+        elif declared is None:
+            effective = "mixed" if spans_devices else actual_devices[0]
+    elif not has_device_facts and declared not in (None, "mixed"):
+        if known_single_device(declared):
+            actual_devices = [declared]
+        else:
+            effective = None
+            actual_devices = []
+    elif not has_device_facts and declared is None and effective not in (None, "mixed"):
+        if not known_single_device(effective):
+            effective = None
+    completed = evidence.get("cpu_fallback_completed_segments")
+    completed_segments = completed if type(completed) is int and completed >= 0 else 0
+    raw_model_verified = evidence.get("model_device_verified") is True
+    raw_exec_flag = evidence.get("execution_devices_verified")
+    raw_exec_verified = raw_exec_flag is True
+    sequence_valid = bool(actual_devices) and all(known_single_device(d) for d in actual_devices) and (
+        (effective == "mixed" and len(set(actual_devices)) > 1)
+        or (effective not in (None, "mixed") and known_single_device(effective) and actual_devices == [effective])
+    )
+    single_verified = bool(
+        effective not in (None, "mixed")
+        and known_single_device(effective)
+        and sequence_valid
+        and raw_model_verified
+        and raw_exec_flag is not False
+    )
+    mixed_verified = bool(effective == "mixed" and sequence_valid and raw_exec_verified)
+    verified = bool(single_verified or mixed_verified)
+    pending = evidence.get("gpu_recovery_pending")
+    rocm_fallback_used = evidence.get("cpu_fallback_active") is True or completed_segments > 0
+    nested_fallback = evidence.get("mps_local_fallback")
+    explicit_mps = (
+        evidence.get("mps_fallback_used") is True
+        or isinstance(nested_fallback, dict) and nested_fallback.get("used") is True
+    )
+    mps_partial = bool(
+        effective == "mixed" and (
+            set(actual_devices) == {"mps", "cpu"}
+            or (
+                isinstance(nested_fallback, dict)
+                and nested_fallback.get("used") is True
+                and nested_fallback.get("partial") is True
+            )
+        )
+    )
+    mps_fallback_used = bool(
+        verified and (
+            explicit_mps or mps_partial
+        or (
+            requested == "mps"
+            and effective == "cpu"
+            and actual_devices in ([], ["cpu"])
+        )
+        )
+    )
+    mps_kind = (
+        "partial_mixed_mps_cpu" if mps_fallback_used and mps_partial
+        else "full_mps_to_cpu" if mps_fallback_used
+        else None
+    )
+    mps_local_fallback = {
+        "used": mps_fallback_used,
+        "partial": bool(mps_fallback_used and mps_partial),
+        "kind": mps_kind,
+        "actual_devices": actual_devices,
+        "worker_isolated": False,
+        "source": "backend.execution_evidence" if mps_fallback_used else None,
+    }
+    record = {
+        "schema": 1,
+        "requested_device": requested,
+        "effective_device": effective,
+        "actual_devices": actual_devices,
+        "cache_hit": False,
+        "executed": True,
+        "device_verified": verified,
+        "fallback_used": bool(rocm_fallback_used or mps_fallback_used),
+        "mps_fallback_used": mps_fallback_used,
+        "mps_local_fallback": mps_local_fallback,
+        "source": "backend.execution_evidence",
+        "evidence": evidence,
+        "verification": {
+            "gpu_recovery_pending": pending if isinstance(pending, bool) else None,
+            "model_device_verified": raw_model_verified,
+            "execution_devices_verified": bool(sequence_valid and (raw_exec_verified or single_verified)),
+            "cpu_fallback_completed_segments": completed_segments,
+            "mps_local_fallback": mps_local_fallback,
+        },
+    }
+    try:
+        encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+    if len(encoded.encode("utf-8")) > 32768:
+        return None
+    return json.loads(encoded)
+
+
 def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_role: Optional[str] = None,
               line_bounds: Optional[dict[str, tuple[int, int]]] = None,
               force_line_ids: Optional[list[str]] = None,
@@ -3283,6 +3493,7 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
     partial result with ``parent_result_id`` and never overwrites anything.
     """
     from .align.backends import get_backend
+    from .align.backends.rocm_fallback import CpuFallbackError
     from .align.emission_cache import EmissionCache, emission_cache_key
     from .align.runner import AlignInputs, run_alignment
     from .audio.analysis import rms_envelope_db
@@ -3358,20 +3569,48 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
 
     progress(0.02, "加载模型")
     backend = backend or get_backend(cfg)
-    info = backend.info()
-    profile = get_profile(info.profile)
-    cache = EmissionCache(store.cache_dir("emissions"))
-    sr = backend.sample_rate
+    try:
+        info = backend.info()
+        profile = get_profile(info.profile)
+        cache = EmissionCache(store.cache_dir("emissions"))
+        sr = backend.sample_rate
+        # Reading a descriptor can be the first operation that actually loads
+        # the weights (Wav2Vec2 resolves its device and model lazily).  If that
+        # load fails, the backend remembers the pending GPU recovery; never
+        # keep using the pre-flight info snapshot to serve an old cache entry.
+        current_info = backend.info()
+    except CpuFallbackError as exc:
+        # This is already a business run, not a metadata-only inspection.  A
+        # GPU probe/load failure followed by unavailable preparation metadata
+        # must still produce a failed fallback notice; the backend does not
+        # pretend a worker started.
+        _publish_fallback_preparation_failure(backend, exc)
+        raise
+    except Exception as exc:
+        if getattr(exc, "rocm_recoverable", False):
+            _publish_fallback_preparation_failure(backend, exc)
+        raise
     emissions: dict[str, Emission] = {}
     assets = {r: snap.asset(r) for r in roles}
 
     def emission_for(role: str) -> Emission:
+        nonlocal current_info
         if role in emissions:
             return emissions[role]
         asset = assets[role]
-        key = emission_cache_key(asset.sha256, role, asset.origin_offset_samples, info, cfg.chunk_s,
+        key = emission_cache_key(asset.sha256, role, asset.origin_offset_samples, current_info, cfg.chunk_s,
                                  cfg.context_s, f"resample_poly->{sr}")
-        em = cache.get(key)
+        # A pending GPU recovery is not a cache hit: a cached emission would
+        # bypass the actual CPU fallback attempt and its user-visible notice.
+        # Check both the refreshed descriptor and the structured execution
+        # evidence so a stale/partial info view cannot hide the failure.
+        evidence_now = _backend_execution_evidence(backend)
+        recovery_pending = (
+            (current_info.extra or {}).get("gpu_recovery_pending") is True
+            or isinstance(evidence_now, dict)
+            and evidence_now.get("gpu_recovery_pending") is True
+        )
+        em = None if recovery_pending else cache.get(key)
         if em is None:
             progress(0.05, f"声学推理（{role}）")
             if cancel is not None:
@@ -3391,8 +3630,18 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
             em = backend.emissions(audio, origin_samples=origin, cancel=cancel, progress=sub_progress)
             if cancel is not None:
                 cancel.check()
-            cache.put(key, em, info, complete=True)
-            em.cache_key = key
+            final_info = backend.info()
+            execution_evidence = _backend_execution_evidence(backend)
+            final_pending = (final_info.extra or {}).get("gpu_recovery_pending") is True or (
+                isinstance(execution_evidence, dict) and execution_evidence.get("gpu_recovery_pending") is True
+            )
+            current_info = final_info
+            if not final_pending:
+                final_key = emission_cache_key(asset.sha256, role, asset.origin_offset_samples, final_info,
+                                               cfg.chunk_s, cfg.context_s, f"resample_poly->{sr}")
+                execution = _cache_execution_record(final_info, execution_evidence)
+                cache.put(final_key, em, final_info, complete=True, execution=execution)
+                em.cache_key = final_key
         emissions[role] = em
         return em
 
@@ -3420,8 +3669,8 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
     emission_for(cfg.audio_role)
     previous = snap.result()
     inp = AlignInputs(
-        # info again after the first inference: it knows the device used (and any GPU → CPU fallback)
-        lyrics=snap.lyrics, mode=snap.mode, calibration=snap.calibration, config=cfg, backend_info=backend.info(),
+        # current_info is refreshed after the first real inference, including any CPU fallback.
+        lyrics=snap.lyrics, mode=snap.mode, calibration=snap.calibration, config=cfg, backend_info=current_info,
         tokenize=backend.tokenize, profile=profile, emission_for=emission_for, available_roles=roles,
         audio_assets={r: a for r, a in assets.items() if a is not None}, audio_duration_ms=original.duration_ms,
         energy_for=energy_for, previous=previous, line_ids=line_ids,
@@ -3438,6 +3687,11 @@ def run_align(h: ProjectHandle, *, line_ids: Optional[list[str]] = None, audio_r
         result.stats["force_realign_line_ids"] = sorted(force_lines)
     if cancel is not None:
         cancel.check()
+    final_info = backend.info()
+    final_evidence = _backend_execution_evidence(backend)
+    result.backend = final_info
+    if final_evidence is not None:
+        result.stats["execution_evidence"] = final_evidence
     if line_ids:
         result.parent_result_id = previous.id if previous else None
     with h.lock:

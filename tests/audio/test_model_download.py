@@ -1,5 +1,6 @@
 """Resumable separation model downloads: broken connections resume from the bytes already read."""
 
+import json
 import zipfile
 
 import httpx
@@ -73,8 +74,9 @@ def test_truncated_file_left_by_the_separator_is_resumed(tmp_path, monkeypatch):
 
 
 def test_older_index_file_is_replaced_not_resumed(tmp_path, monkeypatch):
-    old = b'{"models": ["a"]}'
-    data = b'{"models": ["a", "b", "c"]}'
+    base = {sec: {} for sec in md._REQUIRED_DOWNLOAD_CHECKS_SECTIONS}
+    old = json.dumps({**base, "roformer_download_list": {"a": "1"}}).encode("utf-8")
+    data = json.dumps({**base, "roformer_download_list": {"a": "1", "b": "2", "c": "3"}}).encode("utf-8")
     out = tmp_path / "download_checks.json"
     out.write_bytes(old)
     monkeypatch.setattr(md, "_remote_size", lambda url: len(data))
@@ -145,27 +147,47 @@ def test_repeated_failures_give_a_clear_error_and_keep_partial(tmp_path, monkeyp
         assert "model.ckpt" in str(e) and "重试" in str(e)
 
 
-def test_child_progress_reports_model_download_percentage(monkeypatch):
-    from kara_align.audio import separation as S
+def test_child_progress_reports_model_download_percentage(tmp_path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
 
-    monkeypatch.setattr(S, "_CHILD_SCRIPT", """
-import json, sys, time
+    from kara_align.audio import separation as S
+    from tests.audio.test_audio import _install_fake_separator
+
+    src = tmp_path / "song.wav"
+    sf.write(src, np.zeros((8820, 2), dtype=np.float32), 44100)
+    _install_fake_separator(tmp_path, monkeypatch, presets=("mdx-fast",), body="""
 print("下载 model.ckpt: 42% (400 MB/1.72 GB)", file=sys.stderr, flush=True)
 time.sleep(0.7)
-print("@@RESULT@@" + json.dumps({"files": []}), flush=True)
+audio, sr = sf.read(input_path, always_2d=True)
+v, i = output_dir / "input_(Vocals).wav", output_dir / "input_(Instrumental).wav"
+sf.write(v, audio * 0.75, sr)
+sf.write(i, audio * 0.25, sr)
+return [str(v), str(i)]
 """)
     messages = []
-    files = S._run_child({}, None, lambda f, m: messages.append(m), None, None, "cpu", "人声分离", 0.05, 0.5)
-    assert files == []
+    result = S.separate(
+        src, tmp_path / "out", "mdx-fast",
+        progress=lambda f, m: messages.append(m), stall_s=5,
+    )
+    assert result.vocals_path.exists() and result.instrumental_path.exists()
     assert any("下载分离模型 42%（400 MB/1.72 GB）" in m for m in messages)
 
 
 def test_is_preset_downloaded_checks_the_model_files(tmp_path):
     from kara_align.audio import separation as S
 
+    checks = {sec: {} for sec in S._REQUIRED_DOWNLOAD_CHECKS_SECTIONS}
+    checks["roformer_download_list"]["instvoc"] = {"melband_roformer_instvox_duality_v2.ckpt": "x"}
+    checks["roformer_download_list"]["melband"] = {"model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt": "x"}
+    checks["mdx23c_download_list"]["mdx23c"] = {"MDX23C-8KFFT-InstVoc_HQ.ckpt": "x"}
+    checks["demucs_download_list"]["htdemucs"] = "htdemucs_ft.yaml"
+    (tmp_path / "download_checks.json").write_text(json.dumps(checks), encoding="utf-8")
     p = S.get_preset("instvoc-duality-v2")
     assert not S.is_preset_downloaded(p, tmp_path)
     (tmp_path / p.model_filename).write_bytes(b"weights")
+    assert not S.is_preset_downloaded(p, tmp_path)  # companion YAML still missing
+    (tmp_path / "config_melbandroformer_instvoc_duality.yaml").write_text("fake: true\n", encoding="utf-8")
     assert S.is_preset_downloaded(p, tmp_path)
 
     d = S.get_preset("demucs-htdemucs")
@@ -178,8 +200,10 @@ def test_is_preset_downloaded_checks_the_model_files(tmp_path):
 
     hi = S.get_preset("melband-roformer-hi")
     (tmp_path / hi.model_filename).write_bytes(b"w")
+    (tmp_path / "model_mel_band_roformer_ep_3005_sdr_11.4360.yaml").write_text("fake: true\n", encoding="utf-8")
     assert not S.is_preset_downloaded(hi, tmp_path)  # cleanup model still missing
     (tmp_path / hi.cleanup_model_filename).write_bytes(b"w")
+    (tmp_path / "model_2_stem_full_band_8k.yaml").write_text("fake: true\n", encoding="utf-8")
     assert S.is_preset_downloaded(hi, tmp_path)
 
 
@@ -381,7 +405,11 @@ def test_truncated_zip_is_resumed_even_without_remote_size(tmp_path, monkeypatch
 def test_write_size_sidecars_marks_fetched_models_complete(tmp_path, monkeypatch):
     names = ("model.ckpt", "model.yaml", "download_checks.json")
     for name in names:
-        (tmp_path / name).write_text(f"content:{name}", encoding="utf-8")
+        if name == "download_checks.json":
+            valid_checks = {sec: {} for sec in md._REQUIRED_DOWNLOAD_CHECKS_SECTIONS}
+            (tmp_path / name).write_text(json.dumps(valid_checks), encoding="utf-8")
+        else:
+            (tmp_path / name).write_text(f"content:{name}", encoding="utf-8")
     md.write_size_sidecars(tmp_path)
 
     def snapshot():
