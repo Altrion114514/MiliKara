@@ -1663,8 +1663,14 @@ _RESULT_PROTOCOL = "milikara.separation.result/2"
 _BINDING_PROTOCOL = "milikara.separation.binding/1"
 _MANAGED_ERROR_MARKER = "@@SEPARATION_MANAGED_ERROR@@"
 _MANAGED_ERROR_EXIT = 87
+_MPS_LOAD_OOM_MARKER = "@@SEPARATION_MPS_LOAD_OOM@@"
+_CUDA_LOAD_ERROR_MARKER = "@@CUDA_LOAD_ERROR@@"
 _BINDING_KEY = "_milikara_separation_binding"
 _ATTEMPT_DIR_KEY = "_milikara_attempt_dir"
+
+
+def _is_cuda_load_error_detail(detail: str) -> bool:
+    return detail.startswith("CUDA error: ") or bool(re.match(r"^CUDA out of memory\b", detail))
 
 
 @dataclass
@@ -2038,6 +2044,19 @@ def _parse_child_result(job: _SeparationFallback, label: str, run: _ChildRun, *,
             job.failure_reason = f"{reason}_result_provenance_mismatch"
             raise SeparationProvenanceError(f"{label}结果回执来源校验失败：模型快照摘要已变化")
         job.failure_reason = f"{reason}_failed"
+        req_id = binding.get("request_id")
+        if sys.platform == "darwin":
+            if run.returncode == 1 and binding.get("device") == "auto" and isinstance(req_id, str) and req_id:
+                marker = f"{_MPS_LOAD_OOM_MARKER}{req_id}:{run.execution_pid}"
+                if run.stdout.splitlines().count(marker) == 1:
+                    raise SeparationError(f"{label}加载模型时 MPS 内存不足。")
+        elif run.returncode == 1 and binding.get("device") == "auto" and isinstance(req_id, str) and req_id:
+            prefix = f"{_CUDA_LOAD_ERROR_MARKER}{req_id}:{run.execution_pid} "
+            errors = [line[len(prefix):] for line in run.stdout.splitlines() if line.startswith(prefix)]
+            if len(errors) == 1:
+                detail = errors[0].strip()
+                if _is_cuda_load_error_detail(detail):
+                    raise SeparationError(f"{label}加载模型到 NVIDIA 显卡时失败（退出码 1）：{detail[:180]}")
         tail = " ".join(run.stderr.split())[-240:]
         raise SeparationError(
             f"{label}子进程失败（退出码 {run.returncode}）" + (f"：{tail}" if tail else ""))

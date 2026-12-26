@@ -25,6 +25,7 @@ from kara_align.runtime_notices import notice_scope
 from tests.test_gpu_round6_hip_diagnostics import CountingRocmTorch
 
 _CHILD_PATH = Path(sep.__file__).with_name("separation_child.py")
+_UNSET = object()
 
 
 def _load_child_harness():
@@ -40,6 +41,12 @@ def _exec_load_block(
     *,
     loader,
     rocm_auto: bool = True,
+    actual_device: str = "cuda",
+    request_id: str | None = None,
+    requested_device: str | None = None,
+    torch_cuda: object = _UNSET,
+    torch_hip: object = _UNSET,
+    binding_override: object = _UNSET,
     with_ambient: BaseException | None = None,
     verify_binding_override=None,
     managed_error_types: set[str] | None = None,
@@ -49,8 +56,9 @@ def _exec_load_block(
     helpers, block = _load_child_harness()
     ns: dict = {}
     exec(helpers, ns)
-    token = secrets.token_hex(16)
+    token = request_id or secrets.token_hex(16)
     args = {
+        "device": requested_device if requested_device is not None else ("cpu" if actual_device == "cpu" else "auto"),
         "model_filename": "dummy.ckpt",
         "_milikara_separation_protocol": {
             "request_id": token,
@@ -68,14 +76,20 @@ def _exec_load_block(
 
         loader = _loader
 
+    resolved_cuda = (None if rocm_auto else "12.8") if torch_cuda is _UNSET else torch_cuda
+    resolved_hip = ("7" if rocm_auto else None) if torch_hip is _UNSET else torch_hip
+    resolved_binding = {"request_id": token} if binding_override is _UNSET else binding_override
+
     ns.update(
         _rocm_auto=rocm_auto,
+        _actual_device=actual_device,
+        torch=SimpleNamespace(version=SimpleNamespace(cuda=resolved_cuda, hip=resolved_hip)),
         args=args,
         sep=types.SimpleNamespace(load_model=loader),
         _verify_separator_dirs=lambda _s: None,
         _resolve_bound_snapshot_file=lambda p, **_kw: p,
         _verify_binding=verify_binding_override or (lambda *_a, **_kw: None),
-        _BINDING={},
+        _BINDING=resolved_binding,
     )
     if managed_error_types is not None:
         ns["_is_managed_error"] = lambda exc: type(exc).__name__ in managed_error_types
@@ -399,6 +413,164 @@ def test_r11_non_rocm_nvidia_never_emits_86():
     assert isinstance(raised, SystemExit)
     assert rc == 1
     assert fact is None
+    assert sep._ROCM_FAILURE_MARKER not in out
+    assert out.startswith("@@CUDA_LOAD_ERROR@@")
+    assert f":{os.getpid()} CUDA error: unspecified launch failure\n" in out
+    assert out.endswith(" CUDA error: unspecified launch failure\n")
+
+
+@pytest.mark.parametrize(("device", "error", "is_mps_oom"), [
+    ("mps", "MPS backend out of memory (MPS allocated: 1.0 GB)", True),
+    ("mps", "size mismatch for model weights", False),
+    ("mps", None, False),
+    ("cpu", "MPS backend out of memory", False),
+])
+def test_r11_mps_load_diagnostic(monkeypatch, tmp_path, device, error, is_mps_oom):
+    token = secrets.token_hex(16)
+    loader = _make_wrapped_loader(lambda: RuntimeError(error)) if error else lambda **kw: sys.exit(1)
+    raised, rc, out, fact, managed = _exec_load_block(
+        loader=loader, rocm_auto=False, actual_device=device, request_id=token,
+    )
+    assert isinstance(raised, SystemExit) and rc == 1
+    assert fact is None and managed is None and sep._ROCM_FAILURE_MARKER not in out
+    assert "@@CUDA_LOAD_ERROR@@" not in out
+    monkeypatch.setattr(sys, "platform", "darwin")
+    snapshot = sep.ModelSnapshot(sep._snapshot_manifest_digest({}), "dummy.ckpt", str(tmp_path), {})
+    monkeypatch.setattr(sep, "verify_model_snapshot", lambda s: s.manifest)
+    binding = {"device": "auto", "request_id": token, "model_digest": snapshot.digest}
+    run = sep._ChildRun(os.getpid(), os.getpid(), rc, out, "Please re-download it.", "rocm_auto")
+    job = sep._SeparationFallback("melband-roformer")
+
+    def failure():
+        with pytest.raises(sep.SeparationError) as exc:
+            sep._parse_child_result(job, "人声分离", run, binding=binding, snapshot=snapshot, attempt_out=tmp_path)
+        assert not job.used
+        return str(exc.value)
+
+    message = failure()
+    if is_mps_oom:
+        assert "MPS 内存不足" in message and "re-download" not in message
+        run.stdout = out + out
+        assert "MPS" not in failure()
+        run.stdout = out
+        run.execution_pid += 1
+        assert "MPS" not in failure()
+        run.execution_pid = os.getpid()
+        binding["request_id"] = secrets.token_hex(16)
+        assert "MPS" not in failure()
+        binding["request_id"] = token
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert "MPS" not in failure()
+    else:
+        assert "MPS" not in message and "退出码 1" in message
+
+
+@pytest.mark.parametrize("error", [
+    "CUDA error: unspecified launch failure",
+    "CUDA out of memory. Tried to allocate 2.00 GiB (GPU 0)",
+])
+def test_cuda_load_diagnostic_covers_cuda_error_and_oom(monkeypatch, tmp_path, error):
+    token = secrets.token_hex(16)
+    pid = os.getpid()
+    loader = _make_wrapped_loader(lambda: RuntimeError(f"{error}\nextra stack line"))
+    raised, rc, out, fact, managed = _exec_load_block(
+        loader=loader, rocm_auto=False, actual_device="cuda", request_id=token,
+    )
+    assert isinstance(raised, SystemExit) and rc == 1
+    assert fact is None and managed is None and sep._ROCM_FAILURE_MARKER not in out
+    assert "@@SEPARATION_MPS_LOAD_OOM@@" not in out
+    assert out == f"@@CUDA_LOAD_ERROR@@{token}:{pid} {error}\n"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    manifest = {"files": []}
+    monkeypatch.setattr(sep, "verify_model_snapshot", lambda snap: snap.manifest)
+    binding = {"device": "auto", "request_id": token, "model_digest": sep._snapshot_manifest_digest(manifest)}
+    run = sep._ChildRun(pid, pid, rc, out, "delete and re-download", "rocm_auto")
+    job = sep._SeparationFallback("melband-roformer")
+    with pytest.raises(sep.SeparationError) as exc:
+        sep._parse_child_result(
+            job, "人声分离", run, binding=binding,
+            snapshot=SimpleNamespace(manifest=manifest), attempt_out=tmp_path,
+        )
+    assert not job.used
+    detail = str(exc.value)
+    assert "NVIDIA" in detail and error in detail and "re-download" not in detail
+
+
+@pytest.mark.parametrize("message", [
+    "CUDA error: unspecified launch failure",
+    "CUDA out of memory. Tried to allocate 2.00 GiB",
+])
+def test_cuda_hint_replaces_redownload_only_for_matching_attempt(monkeypatch, tmp_path, message):
+    monkeypatch.setattr(sys, "platform", "win32")
+    manifest = {"files": []}
+    monkeypatch.setattr(sep, "verify_model_snapshot", lambda snap: snap.manifest)
+    out = f"@@CUDA_LOAD_ERROR@@abc:123 {message}\n"
+    run = sep._ChildRun(123, 123, 1, out, "delete and re-download", "rocm_auto")
+    binding = dict(device="auto", request_id="abc", model_digest=sep._snapshot_manifest_digest(manifest))
+
+    def parse_error():
+        job = sep._SeparationFallback("melband-roformer")
+        with pytest.raises(sep.SeparationError) as err:
+            sep._parse_child_result(
+                job, "人声分离", run, binding=binding,
+                snapshot=SimpleNamespace(manifest=manifest), attempt_out=tmp_path,
+            )
+        assert not job.used
+        return str(err.value)
+
+    detail = parse_error()
+    assert "NVIDIA" in detail and message in detail and "re-download" not in detail
+
+    binding["request_id"] = "another-attempt"
+    assert "NVIDIA" not in parse_error()
+    binding["request_id"] = "abc"
+
+    run.execution_pid = 456
+    assert "NVIDIA" not in parse_error()
+    run.execution_pid = 123
+
+    run.stdout = out + out
+    assert "NVIDIA" not in parse_error()
+
+    run.stdout = "@@CUDA_LOAD_ERROR@@abc:123 size mismatch\n"
+    assert "NVIDIA" not in parse_error()
+    run.stdout = out
+
+    binding["device"] = "cpu"
+    assert "NVIDIA" not in parse_error()
+    binding["device"] = "auto"
+
+    run.returncode = 2
+    assert "NVIDIA" not in parse_error()
+    run.returncode = 1
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert "NVIDIA" not in parse_error()
+
+
+@pytest.mark.parametrize(("kwargs", "loader"), [
+    (dict(rocm_auto=False, actual_device="cuda"), _make_wrapped_loader(lambda: RuntimeError("size mismatch for layers.0.weight"))),
+    (dict(rocm_auto=False, actual_device="cuda"), lambda **kw: sys.exit(1)),
+    (dict(rocm_auto=False, actual_device="cpu"), _make_wrapped_loader(lambda: RuntimeError("CUDA error: unspecified launch failure"))),
+    (dict(rocm_auto=False, actual_device="mps"), _make_wrapped_loader(lambda: RuntimeError("CUDA error: unspecified launch failure"))),
+    (dict(rocm_auto=False, actual_device="cuda", requested_device="cpu"), _make_wrapped_loader(lambda: RuntimeError("CUDA out of memory"))),
+    (dict(rocm_auto=False, actual_device="cuda", torch_cuda="12.8", torch_hip="7"), _make_wrapped_loader(lambda: RuntimeError("CUDA error: unspecified launch failure"))),
+    (dict(rocm_auto=True, actual_device="cuda"), _make_wrapped_loader(lambda: RuntimeError("CUDA error: hipErrorNoDevice"))),
+    (dict(rocm_auto=False, actual_device="cuda"), _make_wrapped_loader(lambda: RuntimeError("MPS backend out of memory"))),
+    (
+        dict(rocm_auto=False, actual_device="mps", managed_error_types={"WorkerJobUnavailable"}),
+        _make_wrapped_loader(lambda: type("WorkerJobUnavailable", (RuntimeError,), {"reason_code": "windows_job_unavailable", "stage": "assign"})("MPS backend out of memory")),
+    ),
+    (dict(rocm_auto=False, actual_device="cuda", binding_override=None), _make_wrapped_loader(lambda: RuntimeError("CUDA error: unspecified launch failure"))),
+    (dict(rocm_auto=False, actual_device="mps", binding_override=None), _make_wrapped_loader(lambda: RuntimeError("MPS backend out of memory"))),
+])
+def test_no_cuda_diagnostic_for_unrelated_exit_or_device(kwargs, loader):
+    raised, rc, out, fact, managed = _exec_load_block(loader=loader, **kwargs)
+    assert isinstance(raised, SystemExit) and rc == 1
+    assert fact is None and managed is None
+    assert "@@CUDA_LOAD_ERROR@@" not in out
+    assert "@@SEPARATION_MPS_LOAD_OOM@@" not in out
     assert sep._ROCM_FAILURE_MARKER not in out
 
 

@@ -25,6 +25,8 @@ _PROVENANCE_ERROR_MARKER = "@@SEPARATION_PROVENANCE_ERROR@@"
 _RESULT_PROTOCOL = "milikara.separation.result/2"
 _BINDING_PROTOCOL = "milikara.separation.binding/1"
 _RESULT_MARKER = "@@SEPARATION_RESULT@@"
+_MPS_LOAD_OOM_MARKER = "@@SEPARATION_MPS_LOAD_OOM@@"
+_CUDA_LOAD_ERROR_MARKER = "@@CUDA_LOAD_ERROR@@"
 _ROCM_FAILURE_STAGES = frozenset({
     "gpu_availability", "gpu_device_probe", "gpu_device_select",
     "gpu_model_load", "gpu_forward",
@@ -549,6 +551,10 @@ def _report_rocm_load_system_exit(exc, *, ambient=None):
         _emit_rocm_failure("rocm_hip_runtime_failure", "gpu_model_load", cause)
 
 
+def _is_cuda_load_error_detail(detail):
+    return detail.startswith("CUDA error: ") or bool(re.match(r"^CUDA out of memory\b", detail))
+
+
 def _same_path(left, right):
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
@@ -841,6 +847,32 @@ try:
     except SystemExit as exc:
         if _rocm_auto and not _load_model_completed:
             _report_rocm_load_system_exit(exc, ambient=_ambient_load)
+        elif (not _load_model_completed and _actual_device == "mps"
+              and isinstance(_BINDING, dict) and _BINDING.get("request_id")):
+            # MDXC logs a re-download suggestion after the real error. Preserve
+            # only a verified MPS allocation failure, without changing the exit.
+            inner = _extract_load_system_exit_cause(exc, ambient=_ambient_load)
+            if (inner is not None and not _is_managed_error(inner)
+                    and re.match(r"^MPS backend out of memory\b", str(inner))):
+                print(
+                    f"{_MPS_LOAD_OOM_MARKER}{_BINDING['request_id']}:{os.getpid()}",
+                    flush=True,
+                )
+        elif (not _load_model_completed and args.get("device") == "auto"
+              and _actual_device == "cuda"
+              and isinstance(_BINDING, dict) and _BINDING.get("request_id")
+              and getattr(getattr(torch, "version", None), "cuda", None)
+              and not getattr(getattr(torch, "version", None), "hip", None)):
+            # MDXC logs a corrupt-file hint even for a failed CUDA transfer.
+            # Keep its exit code, but preserve the direct device diagnostic.
+            inner = _extract_load_system_exit_cause(exc, ambient=_ambient_load)
+            if inner is not None and not _is_managed_error(inner):
+                detail = str(inner).partition("\n")[0].strip()
+                if _is_cuda_load_error_detail(detail):
+                    print(
+                        f"{_CUDA_LOAD_ERROR_MARKER}{_BINDING['request_id']}:{os.getpid()} {detail[:180]}",
+                        flush=True,
+                    )
         raise
     except Exception as exc:
         if _rocm_auto:
