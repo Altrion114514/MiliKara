@@ -402,6 +402,73 @@ def test_r11_non_rocm_nvidia_never_emits_86():
     assert sep._ROCM_FAILURE_MARKER not in out
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows worker file handles")
+def test_cancel_retries_locked_input_cleanup(tmp_path, monkeypatch):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project", "cancel")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 4410), np.float32) * 0.1, 44100, subtype="FLOAT")
+    service.add_audio(h, src, "original")
+    token = CancelToken()
+    locked = []
+
+    def cancel_with_open_file(src, dest, *a, **kw):
+        locked.append((dest / "input.wav").open("wb"))
+        token.cancel()
+        token.check()
+
+    monkeypatch.setattr(sep, "separate", cancel_with_open_file)
+    monkeypatch.setattr(service, "time", SimpleNamespace(sleep=lambda _: locked[0].close()))
+    try:
+        with pytest.raises(Cancelled):
+            service.run_separation(h, "melband-roformer", cancel=token)
+        assert locked[0].closed and not Path(locked[0].name).parent.exists()
+        assert [a.role for a in h.project.audio] == ["original"]
+    finally:
+        for handle in locked:
+            handle.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows worker file handles")
+def test_range_preview_cancel_retries_locked_temp_cleanup(tmp_path, monkeypatch):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project_range", "range-cancel")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 44100), np.float32) * 0.1, 44100, subtype="FLOAT")
+    for role in ("original", "vocals", "instrumental"):
+        service.add_audio(h, src, role)
+    token = CancelToken()
+    locked = []
+    preview_dirs = []
+
+    def cancel_with_open_file(src, dest, *a, **kw):
+        preview_dirs.append(Path(dest).parent)
+        locked.append((Path(dest) / "input.wav").open("wb"))
+        token.cancel()
+        token.check()
+
+    monkeypatch.setattr(sep, "separate", cancel_with_open_file)
+    monkeypatch.setattr(service.time, "sleep", lambda _: locked[0].close())
+    try:
+        with pytest.raises(Cancelled):
+            service.preview_separation_ranges(
+                h,
+                [{"start_ms": 0, "end_ms": 500, "source": "original", "preset": "melband-roformer"}],
+                cancel=token,
+            )
+        assert locked[0].closed
+        assert preview_dirs and not preview_dirs[0].exists()
+    finally:
+        for handle in locked:
+            handle.close()
+
+
 # ---------------------------------------------------------------------------
 # End-to-end parent + real separation_child.py subprocess integration test
 # ---------------------------------------------------------------------------

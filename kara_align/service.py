@@ -2586,6 +2586,19 @@ def peaks(h: ProjectHandle, asset: AudioAsset, per_second: int = 200) -> dict:
 SEPARATION_STALL_S = 600.0
 
 
+def _rmtree_after_cancel(path: Path, cancel: Optional[CancelToken]) -> None:
+    """Remove a separation temp directory, retrying briefly on Windows after cancellation."""
+    shutil.rmtree(path, ignore_errors=True)
+    # After forced cancellation Windows may briefly retain handles to the
+    # decoded input and worker logs even after the process tree is reaped.
+    if os.name == "nt" and getattr(cancel, "cancelled", False):
+        for delay in (0.05, 0.1, 0.2, 0.4):
+            if not path.exists():
+                break
+            time.sleep(delay)
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] = None,
                    progress: Optional[Callable[[float, str], None]] = None, device: str = "auto") -> dict:
     """Separate the original; failure raises (never a silent fallback)."""
@@ -2629,7 +2642,7 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
                                  config={"preset": preset, "device": device}, parent_sha256=orig.sha256)
             assets.append(import_asset(path, role, h.assets_dir, source, project_dir=h.dir))  # type: ignore[arg-type]
     finally:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        _rmtree_after_cancel(out_dir, cancel)
     with h.lock:
         # earlier stem sets stay on disk (switchable in 注音与分离); the new set becomes active
         for a in h.project.audio:
@@ -2894,7 +2907,7 @@ def preview_separation_ranges(
         }
     finally:
         if not complete:
-            shutil.rmtree(preview_dir, ignore_errors=True)
+            _rmtree_after_cancel(preview_dir, cancel)
 
 
 def _verify_range_preview_assets(h: ProjectHandle, manifest: dict) -> tuple[AudioAsset, AudioAsset, AudioAsset]:
