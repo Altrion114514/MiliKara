@@ -555,6 +555,14 @@ def _is_cuda_load_error_detail(detail):
     return detail.startswith("CUDA error: ") or bool(re.match(r"^CUDA out of memory\b", detail))
 
 
+def _is_native_cuda_torch(torch_mod):
+    try:
+        version = getattr(torch_mod, "version", None)
+        return bool(getattr(version, "cuda", None)) and not getattr(version, "hip", None)
+    except Exception:
+        return False
+
+
 def _same_path(left, right):
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
@@ -861,13 +869,13 @@ try:
         elif (not _load_model_completed and args.get("device") == "auto"
               and _actual_device == "cuda"
               and isinstance(_BINDING, dict) and _BINDING.get("request_id")
-              and getattr(getattr(torch, "version", None), "cuda", None)
-              and not getattr(getattr(torch, "version", None), "hip", None)):
+              and _is_native_cuda_torch(globals().get("torch"))):
             # MDXC logs a corrupt-file hint even for a failed CUDA transfer.
             # Keep its exit code, but preserve the direct device diagnostic.
             inner = _extract_load_system_exit_cause(exc, ambient=_ambient_load)
             if inner is not None and not _is_managed_error(inner):
-                detail = str(inner).partition("\n")[0].strip()
+                lines = str(inner).splitlines()
+                detail = lines[0].strip() if lines else ""
                 if _is_cuda_load_error_detail(detail):
                     print(
                         f"{_CUDA_LOAD_ERROR_MARKER}{_BINDING['request_id']}:{os.getpid()} {detail[:180]}",

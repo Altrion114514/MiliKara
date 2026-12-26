@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -2586,24 +2587,39 @@ def peaks(h: ProjectHandle, asset: AudioAsset, per_second: int = 200) -> dict:
 SEPARATION_STALL_S = 600.0
 
 
+def _dir_identity(path: Path) -> Optional[tuple[int, int]]:
+    """Return (st_dev, st_ino) for a real non-symlink directory, or None if absent/unreadable."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
 def _rmtree_after_cancel(path: Path, cancel: Optional[CancelToken]) -> None:
     """Remove a separation temp directory, retrying briefly on Windows after cancellation."""
+    initial_id = _dir_identity(path)
     shutil.rmtree(path, ignore_errors=True)
     # After forced cancellation Windows may briefly retain handles to the
     # decoded input and worker logs even after the process tree is reaped.
-    if os.name == "nt" and getattr(cancel, "cancelled", False):
-        for delay in (0.05, 0.1, 0.2, 0.4):
-            if not path.exists():
-                break
-            time.sleep(delay)
-            shutil.rmtree(path, ignore_errors=True)
+    if initial_id is None or os.name != "nt" or not getattr(cancel, "cancelled", False):
+        return
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        cur_id = _dir_identity(path)
+        if cur_id is None or cur_id != initial_id:
+            break
+        time.sleep(delay)
+        cur_id = _dir_identity(path)
+        if cur_id is None or cur_id != initial_id:
+            break
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] = None,
                    progress: Optional[Callable[[float, str], None]] = None, device: str = "auto") -> dict:
     """Separate the original; failure raises (never a silent fallback)."""
-    import hashlib
-
     from .audio.io import import_asset
     from .audio.separation import is_known_preset, separate
 
@@ -2621,14 +2637,12 @@ def run_separation(h: ProjectHandle, preset: str, cancel: Optional[CancelToken] 
     _assert_spawn_admitted()
     src = asset_path(h, orig)
     root = store.cache_dir("separation")
-    # the folder name is a hash (never built from user input); it is removed below, so it must be in the cache
-    out_dir = root / hashlib.sha256(f"{orig.sha256}:{preset}".encode("utf-8")).hexdigest()[:32]
+    # the folder name is a fresh 32-char hex id (never built from user input); removed below inside the cache
+    out_dir = root / uuid.uuid4().hex
     if not store.inside(root, out_dir):
         raise ServiceError("分离缓存路径无效")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)  # never trust a possibly partial earlier run
     _assert_spawn_admitted()
-    out_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True, exist_ok=False)
     try:
         result = separate(src, out_dir, preset, cancel=cancel, progress=progress, device=device,
                           stall_s=SEPARATION_STALL_S)
@@ -2894,10 +2908,16 @@ def preview_separation_ranges(
             "original_sha256": original.sha256, "vocals_sha256": vocals.sha256,
             "instrumental_sha256": instrumental.sha256, "entries": rows,
         }
+        if cancel is not None:
+            cancel.check()
         store.atomic_write_text(preview_dir / "manifest.json", json.dumps(manifest, ensure_ascii=False))
-        complete = True
+        if cancel is not None:
+            cancel.check()
         if progress:
             progress(1.0, "所有区间已完成，可试听后应用")
+        if cancel is not None:
+            cancel.check()
+        complete = True
         return {
             "preview_id": preview_id, "device": device,
             "base_sha256": {

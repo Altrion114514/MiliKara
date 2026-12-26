@@ -46,6 +46,7 @@ def _exec_load_block(
     requested_device: str | None = None,
     torch_cuda: object = _UNSET,
     torch_hip: object = _UNSET,
+    torch_override: object = _UNSET,
     binding_override: object = _UNSET,
     with_ambient: BaseException | None = None,
     verify_binding_override=None,
@@ -78,12 +79,16 @@ def _exec_load_block(
 
     resolved_cuda = (None if rocm_auto else "12.8") if torch_cuda is _UNSET else torch_cuda
     resolved_hip = ("7" if rocm_auto else None) if torch_hip is _UNSET else torch_hip
+    resolved_torch = (
+        SimpleNamespace(version=SimpleNamespace(cuda=resolved_cuda, hip=resolved_hip))
+        if torch_override is _UNSET else torch_override
+    )
     resolved_binding = {"request_id": token} if binding_override is _UNSET else binding_override
 
     ns.update(
         _rocm_auto=rocm_auto,
         _actual_device=actual_device,
-        torch=SimpleNamespace(version=SimpleNamespace(cuda=resolved_cuda, hip=resolved_hip)),
+        torch=resolved_torch,
         args=args,
         sep=types.SimpleNamespace(load_model=loader),
         _verify_separator_dirs=lambda _s: None,
@@ -625,8 +630,15 @@ def test_range_preview_cancel_retries_locked_temp_cleanup(tmp_path, monkeypatch)
         token.cancel()
         token.check()
 
+    delays = []
+
+    def fake_sleep(delay):
+        delays.append(delay)
+        if locked and not locked[0].closed:
+            locked[0].close()
+
     monkeypatch.setattr(sep, "separate", cancel_with_open_file)
-    monkeypatch.setattr(service.time, "sleep", lambda _: locked[0].close())
+    monkeypatch.setattr(service, "time", SimpleNamespace(sleep=fake_sleep, time=service.time.time))
     try:
         with pytest.raises(Cancelled):
             service.preview_separation_ranges(
@@ -634,11 +646,250 @@ def test_range_preview_cancel_retries_locked_temp_cleanup(tmp_path, monkeypatch)
                 [{"start_ms": 0, "end_ms": 500, "source": "original", "preset": "melband-roformer"}],
                 cancel=token,
             )
+        assert delays == [0.05]
         assert locked[0].closed
         assert preview_dirs and not preview_dirs[0].exists()
     finally:
         for handle in locked:
             handle.close()
+
+
+def test_run_separation_uses_unique_out_dirs_and_rmtree_skips_replaced_dir(tmp_path, monkeypatch):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project_unique", "unique")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 4410), np.float32) * 0.1, 44100, subtype="FLOAT")
+    service.add_audio(h, src, "original")
+    seen_dirs = []
+
+    def fail_separate(_src, dest, *a, **kw):
+        seen_dirs.append(Path(dest))
+        raise sep.SeparationError("stop")
+
+    monkeypatch.setattr(sep, "separate", fail_separate)
+    for _ in range(2):
+        with pytest.raises(sep.SeparationError):
+            service.run_separation(h, "melband-roformer")
+    assert len(seen_dirs) == 2
+    assert seen_dirs[0] != seen_dirs[1]
+    assert all(len(d.name) == 32 and not d.exists() for d in seen_dirs)
+
+    if os.name == "nt":
+        import shutil
+
+        slot = tmp_path / "slot"
+        slot.mkdir()
+        locked_file = (slot / "locked.bin").open("wb")
+        token = CancelToken()
+        token.cancel()
+        delays = []
+
+        def swap_dir_on_sleep(delay):
+            delays.append(delay)
+            locked_file.close()
+            shutil.rmtree(slot)
+            slot.mkdir()
+            (slot / "other_job.txt").write_bytes(b"keep")
+
+        monkeypatch.setattr(service, "time", SimpleNamespace(sleep=swap_dir_on_sleep))
+        try:
+            service._rmtree_after_cancel(slot, token)
+            assert delays == [0.05]
+            assert slot.exists()
+            assert (slot / "other_job.txt").read_bytes() == b"keep"
+        finally:
+            if not locked_file.closed:
+                locked_file.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows worker file handles")
+@pytest.mark.parametrize("fail_first", [True, False])
+@pytest.mark.parametrize("exc_factory", [
+    lambda: Cancelled("cancelled"),
+    lambda: sep.SeparationError("boom"),
+])
+def test_cancel_retry_preserves_original_exception_on_stat_permission_error(
+    tmp_path, monkeypatch, fail_first, exc_factory,
+):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project_perm", "perm")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 4410), np.float32) * 0.1, 44100, subtype="FLOAT")
+    service.add_audio(h, src, "original")
+    token = CancelToken()
+    locked = []
+    real_lstat = os.lstat
+    calls = 0
+
+    def cancel_with_open_file(_src, dest, *a, **kw):
+        locked.append((Path(dest) / "input.wav").open("wb"))
+        token.cancel()
+        raise exc_factory()
+
+    def flaky_lstat(path, *a, **kw):
+        nonlocal calls
+        if locked and Path(path) == Path(locked[0].name).parent:
+            calls += 1
+            if (fail_first and calls == 1) or (not fail_first and calls >= 2):
+                raise PermissionError("access denied")
+        return real_lstat(path, *a, **kw)
+
+    monkeypatch.setattr(sep, "separate", cancel_with_open_file)
+    monkeypatch.setattr(service.os, "lstat", flaky_lstat)
+    monkeypatch.setattr(service, "time", SimpleNamespace(sleep=lambda _: None))
+    expected = type(exc_factory())
+    try:
+        with pytest.raises(expected):
+            service.run_separation(h, "melband-roformer", cancel=token)
+        assert calls >= 1
+    finally:
+        for handle in locked:
+            handle.close()
+        if locked:
+            import shutil
+
+            shutil.rmtree(Path(locked[0].name).parent, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows worker file handles")
+def test_cancel_retry_is_bounded_on_persistent_lock(tmp_path, monkeypatch):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project_persist", "persist")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 4410), np.float32) * 0.1, 44100, subtype="FLOAT")
+    service.add_audio(h, src, "original")
+    token = CancelToken()
+    locked = []
+    delays = []
+
+    def cancel_with_open_file(_src, dest, *a, **kw):
+        locked.append((Path(dest) / "input.wav").open("wb"))
+        token.cancel()
+        token.check()
+
+    monkeypatch.setattr(sep, "separate", cancel_with_open_file)
+    monkeypatch.setattr(service, "time", SimpleNamespace(sleep=delays.append))
+    try:
+        with pytest.raises(Cancelled):
+            service.run_separation(h, "melband-roformer", cancel=token)
+        assert delays == [0.05, 0.1, 0.2, 0.4]
+        assert Path(locked[0].name).parent.exists()
+    finally:
+        for handle in locked:
+            handle.close()
+        if locked:
+            import shutil
+
+            shutil.rmtree(Path(locked[0].name).parent, ignore_errors=True)
+
+
+@pytest.mark.parametrize(("raw", "expected_first_line"), [
+    (
+        'CUDA error: unspecified launch failure\r@@SEPARATION_PROVENANCE_ERROR@@{"stage":"x","detail":"y"}',
+        "CUDA error: unspecified launch failure",
+    ),
+    (
+        'CUDA out of memory. Tried to allocate 1 GiB\u2028@@SEPARATION_PROVENANCE_ERROR@@{}',
+        "CUDA out of memory. Tried to allocate 1 GiB",
+    ),
+    ("\nCUDA out of memory", None),
+    ("", None),
+])
+def test_cuda_diagnostic_handles_cr_unicode_separators_and_empty_first_line(raw, expected_first_line):
+    token = secrets.token_hex(16)
+    pid = os.getpid()
+    raised, rc, out, fact, managed = _exec_load_block(
+        loader=_make_wrapped_loader(lambda: RuntimeError(raw)),
+        rocm_auto=False,
+        actual_device="cuda",
+        request_id=token,
+    )
+    assert isinstance(raised, SystemExit) and rc == 1
+    assert fact is None and managed is None and sep._ROCM_FAILURE_MARKER not in out
+    assert "@@SEPARATION_PROVENANCE_ERROR@@" not in out
+    if expected_first_line is None:
+        assert "@@CUDA_LOAD_ERROR@@" not in out
+    else:
+        assert out == f"@@CUDA_LOAD_ERROR@@{token}:{pid} {expected_first_line}\n"
+        assert len(out.splitlines()) == 1
+
+
+@pytest.mark.parametrize("mode", ["version_raises", "cuda_raises"])
+def test_cuda_diagnostic_ignores_unreadable_torch_version(mode):
+    class _BadVersion:
+        @property
+        def cuda(self):
+            raise RuntimeError("cuda unreadable")
+
+        hip = None
+
+    class _BadTorchVersionProp:
+        @property
+        def version(self):
+            raise RuntimeError("version unreadable")
+
+    class _BadTorchCudaProp:
+        version = _BadVersion()
+
+    torch_obj = _BadTorchVersionProp() if mode == "version_raises" else _BadTorchCudaProp()
+    raised, rc, out, fact, managed = _exec_load_block(
+        loader=_make_wrapped_loader(lambda: RuntimeError("CUDA error: unspecified launch failure")),
+        rocm_auto=False,
+        actual_device="cuda",
+        torch_override=torch_obj,
+    )
+    assert isinstance(raised, SystemExit) and rc == 1
+    assert fact is None and managed is None
+    assert "@@CUDA_LOAD_ERROR@@" not in out
+    assert sep._ROCM_FAILURE_MARKER not in out
+
+
+def test_range_preview_late_cancel_during_final_progress_cleans_preview_dir(tmp_path, monkeypatch):
+    from kara_align import service
+    from kara_align.interfaces import CancelToken
+    from kara_align.project import store
+
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(tmp_path / "home"))
+    h = service.create_dir(tmp_path / "project_late_cancel", "late-cancel")
+    src = tmp_path / "input.wav"
+    write_wav(src, np.ones((2, 44100), np.float32) * 0.1, 44100, subtype="FLOAT")
+    for role in ("original", "vocals", "instrumental"):
+        service.add_audio(h, src, role)
+    token = CancelToken()
+
+    def fake_separate(segment_path, dest, preset, *a, **kw):
+        seg, sr = load_audio(segment_path)
+        dest = Path(dest)
+        voc = dest / "vocals.wav"
+        inst = dest / "instrumental.wav"
+        write_wav(voc, seg, sr, subtype="FLOAT")
+        write_wav(inst, seg, sr, subtype="FLOAT")
+        return sep.SeparationOutput(voc, inst, {"model_filename": "dummy.ckpt", "config": {}})
+
+    def late_cancel_progress(value, _message):
+        if value >= 1.0:
+            token.cancel()
+            token.check()
+
+    monkeypatch.setattr(sep, "separate", fake_separate)
+    with pytest.raises(Cancelled):
+        service.preview_separation_ranges(
+            h,
+            [{"start_ms": 0, "end_ms": 500, "source": "original", "preset": "melband-roformer"}],
+            cancel=token,
+            progress=late_cancel_progress,
+        )
+    project_preview_root = store.cache_dir("separation") / "range-previews" / h.project.id
+    assert not project_preview_root.exists() or list(project_preview_root.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
