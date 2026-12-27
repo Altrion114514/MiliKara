@@ -212,6 +212,26 @@ def test_validate_upload():
         io.validate_upload("x.mp3", b"ID3", 10, max_bytes=5)
 
 
+def test_import_error_shows_filename_without_project_paths(tmp_path, monkeypatch):
+    src = tmp_path / "歌曲.mp3"
+    src.write_bytes(b"ID3" + bytes(200))
+    assets = tmp_path / "private-project" / "assets"
+    monkeypatch.setattr(io, "ffprobe_path", lambda: "ffprobe")
+
+    def bad_probe(cmd, **kwargs):
+        path = Path(cmd[-1])
+        assert path.parent == assets
+        return 1, b"", f"{path}: bad file. " + "x" * 150 + f"{path.as_posix()}: invalid"
+
+    monkeypatch.setattr(io, "run_tool", bad_probe)
+    with pytest.raises(io.AudioError) as error:
+        io.import_asset(src, "original", assets)
+    detail = str(error.value)
+    assert "歌曲.mp3: bad file" in detail
+    assert "private-project" not in detail and str(tmp_path) not in detail
+    assert io.file_sha256(src) not in detail
+
+
 def test_import_asset(tmp_path):
     src = tmp_path / "in.wav"
     io.write_wav(src, _click(22050, 0.5, 0.1), 22050)

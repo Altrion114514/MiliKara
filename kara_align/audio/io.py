@@ -141,6 +141,13 @@ def run_tool(cmd: list[str], *, timeout: float, cancel=None, stdout=None, what: 
                 out_f.close()
 
 
+def _media_error_detail(err: str, path: PathLike) -> str:
+    # Remove the input path before truncating. A long project directory can
+    # otherwise survive as a partial path that the upload handler cannot match.
+    file = Path(path)
+    return err.replace(str(path), file.name).replace(file.as_posix(), file.name).strip()[:300]
+
+
 def _ffprobe_stream(path: PathLike, cancel=None) -> dict:
     probe = ffprobe_path()
     if not probe:
@@ -151,7 +158,7 @@ def _ffprobe_stream(path: PathLike, cancel=None) -> dict:
                                "stream=codec_name,codec_tag_string,sample_rate,channels", "-of", "json", str(path)],
                               timeout=PROBE_TIMEOUT_S, cancel=cancel, what="ffprobe")
     if code != 0:
-        raise AudioError(f"无法读取音频信息：{err.strip()[:300]}")
+        raise AudioError(f"无法读取音频信息：{_media_error_detail(err, path)}")
     try:
         streams = json.loads(out.decode("utf-8", errors="replace") or "{}").get("streams") or []
         info = {
@@ -224,7 +231,7 @@ def _decode_av3a(path: PathLike, decoder: Path, cancel=None) -> tuple[np.ndarray
                 timeout=DECODE_TIMEOUT_S, cancel=cancel, what="FFmpeg AV3A 音频包提取",
             )
             if code != 0 or not packets.is_file() or packets.stat().st_size == 0:
-                detail = err.strip()[:300]
+                detail = _media_error_detail(err, path)
                 raise AudioError(f"无法从媒体文件提取 AV3A 音频包{f'：{detail}' if detail else ''}")
             command = [str(decoder), str(packets), str(wav)]
             what = "AV3A 解码器"
@@ -233,7 +240,7 @@ def _decode_av3a(path: PathLike, decoder: Path, cancel=None) -> tuple[np.ndarray
             command.insert(0, sys.executable)
         code, _, err = run_tool(command, timeout=DECODE_TIMEOUT_S, cancel=cancel, what=what)
         if code != 0:
-            detail = err.strip()[:300]
+            detail = _media_error_detail(err, path)
             raise AudioError(f"AV3A 解码器失败（退出码 {code}）{f'：{detail}' if detail else ''}")
         if not wav.is_file() or wav.stat().st_size == 0:
             raise AudioError("AV3A 解码器没有生成有效的 WAV 文件")
@@ -272,13 +279,13 @@ def _ffmpeg_decode(path: PathLike, cancel=None) -> tuple[np.ndarray, int]:
             if is_av3a:
                 if decoder is not None:
                     return _decode_av3a(path, decoder, cancel)
-                detail = err.strip()[:300]
+                detail = _media_error_detail(err, path)
                 raise AudioError(
                     "检测到 AVS3-P3 / Audio Vivid 音频（MP4 标记 av3a），当前 FFmpeg 无法解码。"
                     "请使用支持 AV3A 的 FFmpeg，或配置 KARA_ALIGN_AV3A_DECODER。"
                     f"{f' FFmpeg 信息：{detail}' if detail else ''}"
                 )
-            raise AudioError(f"ffmpeg 解码失败：{err.strip()[:300]}")
+            raise AudioError(f"ffmpeg 解码失败：{_media_error_detail(err, path)}")
         pcm.seek(0)
         data = np.fromfile(pcm, dtype="<f4")
     n = len(data) // ch
@@ -443,7 +450,11 @@ def import_asset(
         tmp = dest.with_suffix(dest.suffix + ".part")
         shutil.copyfile(src, tmp)
         os.replace(tmp, dest)
-    info = probe_audio(dest)
+    try:
+        info = probe_audio(dest)
+    except AudioError as exc:
+        # The decoder saw the content-addressed copy. Show the original name.
+        raise AudioError(str(exc).replace(dest.name, src.name)) from exc
     base = Path(project_dir) if project_dir is not None else assets.parent
     try:
         rel = Path(os.path.relpath(dest, base)).as_posix()  # stored with "/" on every system
