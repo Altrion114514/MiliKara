@@ -32,7 +32,7 @@
   #define MyLzmaBlockThreads "4"
 #endif
 #ifndef MyLzmaBlockSize
-  #define MyLzmaBlockSize "32768"
+  #define MyLzmaBlockSize "131072"
 #endif
 
 [Setup]
@@ -60,9 +60,9 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 Compression=lzma2/fast
 CompressionThreads=auto
-SolidCompression=no
+SolidCompression=yes
 LZMAUseSeparateProcess=yes
-LZMADictionarySize=32768
+LZMADictionarySize=65536
 LZMABlockSize={#MyLzmaBlockSize}
 LZMANumBlockThreads={#MyLzmaBlockThreads}
 #if (MyVariant != "cpu") || (ForceSpanning == "1")

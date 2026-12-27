@@ -62,7 +62,7 @@ def ensure_icon() -> Path:
 
 
 def default_lzma_threads() -> int:
-    return min(24, max(2, os.cpu_count() or 4))
+    return min(16, max(2, (os.cpu_count() or 4) // 2))
 
 
 def build_installer(
@@ -72,7 +72,7 @@ def build_installer(
     version: str,
     variant: str,
     lzma_threads: int | None = None,
-    lzma_block_kb: int = 32768,
+    lzma_block_kb: int = 131072,
 ) -> list[Path]:
     app_dir = app_dir.resolve()
     out_dir = out_dir.resolve()
@@ -148,8 +148,8 @@ def main() -> None:
     ap.add_argument("out_dir")
     ap.add_argument("--version", required=True)
     ap.add_argument("--variant", choices=["cpu", "cuda", "rocm"], required=True)
-    ap.add_argument("--lzma-threads", type=int, default=None, help="Inno Setup LZMANumBlockThreads (default: min(24, cpu_count))")
-    ap.add_argument("--lzma-block-kb", type=int, default=32768, help="Inno Setup LZMABlockSize in KiB (default: 32768)")
+    ap.add_argument("--lzma-threads", type=int, default=None, help="Inno Setup LZMANumBlockThreads (default: min(16, max(2, cpu_count // 2)))")
+    ap.add_argument("--lzma-block-kb", type=int, default=131072, help="Inno Setup LZMABlockSize in KiB (default: 131072)")
     args = ap.parse_args()
     build_installer(
         Path(args.app_dir),
