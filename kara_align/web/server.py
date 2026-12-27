@@ -348,6 +348,19 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             asr.cleanup_stale_import_dirs(max_age_s=0.0)
         except Exception:
             pass
+        # fresh local installs often lack ffmpeg: fetch a static build in the
+        # background so decoding / merging / burning work without manual setup
+        import threading
+
+        def _prefetch_ffmpeg():
+            try:
+                from ..ffdl import ensure_ffmpeg
+
+                ensure_ffmpeg()
+            except Exception:
+                pass  # the feature that needs ffmpeg shows the real error
+
+        threading.Thread(target=_prefetch_ffmpeg, daemon=True, name="ffmpeg-prefetch").start()
         yield
         # stopping the server: cancel running work (separation / AI / ffmpeg subprocesses stop with it)
         tq.shutdown()
@@ -799,7 +812,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
 
         default_dir: Optional[Path] = None
         try:
-            cfg_dir = (app_settings.load().simple.export_dir or "").strip()
+            cfg_dir = app_settings.load().export_dir.strip()
             if cfg_dir and Path(cfg_dir).expanduser().is_dir():
                 default_dir = Path(cfg_dir).expanduser()
         except Exception:
@@ -1643,7 +1656,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         if not save_dir and save.strip().lower() in ("1", "true", "yes", "on"):
             from ..videodl import default_dir
 
-            save_dir = str(default_dir(Path(ws.root).parent))
+            save_dir = str(default_dir())
         if save_dir:
             try:
                 target_dir = Path(save_dir).expanduser()
@@ -1664,19 +1677,28 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
     async def download_video(body: VideoDownloadBody):
         """Download a video (or only its audio) with yt-dlp, for the 工具箱 dialog (no project involved).
 
-        Saved to ``body.dir`` when given, else the ``Source`` folder next to the projects folder."""
+        Saved to ``body.dir`` when given, else the ``Source`` folder in the MiliKara folder."""
         from ..videodl import VideoDownloadError, check_url, default_dir, download
 
         try:
             check_url(body.url)
         except VideoDownloadError as e:
             raise HTTPException(400, str(e)) from e
-        dest = Path(body.dir).expanduser() if (body.dir or "").strip() else default_dir(Path(ws.root).parent)
+        dest = Path(body.dir).expanduser() if (body.dir or "").strip() else default_dir()
         try:
             path, _title = await run_in_threadpool(download, body.url, body.kind, dest)
         except VideoDownloadError as e:
             raise HTTPException(400, str(e)) from e
         return {"filename": path.name, "path": str(path), "size": path.stat().st_size}
+
+    @app.get("/api/default-dirs")
+    def default_dirs():
+        """The default folders for 工具箱 downloads (Source) and exports (Video): both in the
+        MiliKara folder, shown as the placeholders of the 保存位置 / 导出目录 inputs."""
+        from ..project import store
+        from ..videodl import default_dir
+
+        return {"source": str(default_dir()), "video": str(store.app_dir() / "Video")}
 
     @app.post("/api/browse/dir")
     async def browse_dir():

@@ -16,6 +16,8 @@ dist/
 # local data
 .kara_align/
 /work/
+/Source/
+/Video/
 *.wav
 *.mp3
 *.flac

@@ -158,6 +158,11 @@ def test_desktop_server_endpoints_and_native_save(tmp_path, monkeypatch):
         busy = c.get("/api/desktop/busy").json()
         assert busy == {"busy": False, "count": 0, "tasks": []}
 
+        assert c.get("/api/default-dirs").json() == {
+            "source": str(home / "Source"),
+            "video": str(home / "Video"),
+        }
+
         # Shutdown requires the host token
         assert c.post("/api/desktop/shutdown", headers={"Origin": "http://testserver"}).status_code == 403
         assert c.post("/api/desktop/shutdown", headers={"Origin": "http://testserver", "X-MiliKara-Desktop": "1"}).status_code == 403
@@ -187,7 +192,16 @@ def test_desktop_server_endpoints_and_native_save(tmp_path, monkeypatch):
         saved_dest = tmp_path / "exports_out" / "my_package.kara.zip"
         from kara_align.web import dialogs
 
-        monkeypatch.setattr(dialogs, "pick_save_file", lambda name, prompt="保存导出文件", default_dir=None: saved_dest)
+        custom = tmp_path / "导出 目录"
+        custom.mkdir()
+        settings = c.put("/api/settings", json={"export_dir": str(custom)}, headers={"Origin": "http://testserver"})
+        assert settings.status_code == 200
+
+        def pick(name, prompt, default_dir=None):
+            assert default_dir == custom
+            return saved_dest
+
+        monkeypatch.setattr(dialogs, "pick_save_file", pick)
         r_save = c.post(
             "/api/desktop/save",
             json={"url": f"/api/projects/{pid}/package", "filename": "my_package.kara.zip"},

@@ -289,6 +289,11 @@ export async function restartDesktopApp(): Promise<{ ok: boolean; restarting: bo
   return desktopPost('/api/desktop/restart');
 }
 
+/** The default folders for 工具箱 downloads (Source) and exports (Video), both in the MiliKara folder. */
+export async function defaultDirs(): Promise<{ source: string; video: string }> {
+  return api.get('/api/default-dirs');
+}
+
 /**
  * Download a server file without leaving the page: failures become a readable
  * error instead of a JSON page.  In desktop window mode, opens the native OS

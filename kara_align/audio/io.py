@@ -50,6 +50,9 @@ def ffmpeg_path() -> str:
         for cand in ("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
             if os.path.exists(cand):
                 return cand
+        from ..ffdl import cached_ffmpeg
+        exe = cached_ffmpeg()  # the copy an earlier auto-download put in <KARA_ALIGN_HOME>/bin
+    if not exe:
         raise AudioError("找不到 ffmpeg；请安装 ffmpeg 或设置 KARA_ALIGN_FFMPEG")
     return exe
 

@@ -217,7 +217,7 @@ function PreviewDialog({ preview, onClose, downloadUrl }: {
 function RecentExports() {
   return (
     <SharedRecentExports jobKinds={['burn', 'mix', 'video']} match={(n) => /\.(mp4|wav|ass|lrc|csv|json)$/i.test(n)}
-      description="项目 exports 文件夹里的视频、混音等文件（重启服务后仍在）。" />
+      description="MiliKara 文件夹下 Video 里的视频、混音等文件（重启服务后仍在）。" />
   );
 }
 

@@ -1,5 +1,7 @@
 """Shared test setup: tests never move, copy or re-download the user's model files."""
 
+import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,12 @@ def _own_folders_elsewhere(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("KARA_ALIGN_MODELS", str(_APP_MODELS))
     monkeypatch.setenv("KARA_ALIGN_HOME", str(base / "home"))
     monkeypatch.setenv("HF_HUB_CACHE", str(base / "hf-hub"))
+    # the auto-downloaded ffmpeg lives in the real home; keep it reachable while
+    # KARA_ALIGN_HOME points at the temporary folder
+    if not os.environ.get("KARA_ALIGN_FFMPEG") and shutil.which("ffmpeg") is None:
+        exe = Path.home() / ".kara_align" / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        if exe.is_file():
+            monkeypatch.setenv("KARA_ALIGN_FFMPEG", str(exe))
     from kara_align.audio import separation
 
     monkeypatch.setattr(separation, "_OLD_MODEL_DIRS", [])

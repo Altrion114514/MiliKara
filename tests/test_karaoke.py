@@ -324,7 +324,7 @@ def test_preview_and_burn(tmp_path):
     assert ((arr0[..., 2] > 150) & (arr0[..., 0] < 120)).sum() < sung.sum()
 
     out = S.karaoke_burn(h, background="black", audio="original")
-    path = h.dir / "exports" / out["filename"]
+    path = S.exports_dir(h) / out["filename"]
     info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
                            "-show_entries", "format=duration", "-of", "json", str(path)], capture_output=True, text=True)
     assert '"video"' in info.stdout and '"audio"' in info.stdout and '"width": 1920' in info.stdout
@@ -459,7 +459,7 @@ def test_burn_reduced_vocals_uses_its_own_level(tmp_path, monkeypatch):
     out = S.karaoke_burn(h, background="black", audio="mix")
     assert re.fullmatch(r"k-karaoke-vocal30-\d{8}-\d{6}\.mp4", out["filename"])  # the karaoke page's own level
     again = S.karaoke_burn(h, background="black", audio="mix")["filename"]
-    assert again != out["filename"] and (h.dir / "exports" / out["filename"]).exists()  # never overwritten
+    assert again != out["filename"] and (S.exports_dir(h) / out["filename"]).exists()  # never overwritten
     assert "-karaoke-vocal0-" in S.karaoke_burn(h, background="black", audio="mix", vocal_keep_pct=0)["filename"]
     assert h.project.mix.vocal_keep_pct == 80.0  # Export page settings untouched
     with pytest.raises(S.ServiceError):
@@ -495,7 +495,7 @@ def test_several_videos_with_different_sound(tmp_path, monkeypatch):
     assert [re.sub(r"-\d{8}-\d{6}(-\d+)?\.mp4$", "", v["filename"]) for v in vids] == [
         "k-karaoke", "k-karaoke-vocal0", "k-karaoke-vocal30", "k-karaoke-noaudio"]
     assert made == [True, True, True, False]  # sound, sound, sound, none
-    assert all((h.dir / "exports" / v["filename"]).exists() for v in vids)
+    assert all((S.exports_dir(h) / v["filename"]).exists() for v in vids)
     # 人声 0% is the 伴唱: made once
     assert len(S.karaoke_burn_versions(h, ["instrumental", "mix"], background="black", vocal_keep_pct=0)["videos"]) == 1
     with pytest.raises(S.ServiceError):

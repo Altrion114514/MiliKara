@@ -283,7 +283,7 @@ def test_task_runs_from_upload_to_video(tmp_path, monkeypatch):
     # pasted lyrics without [ti:] and no name typed: no title card showing the file name
     assert not k.info.enabled and any("没有歌名" in w for w in t.warnings)
     assert (k.timing.lead_in_ms, k.timing.hold_ms, k.layout.margin_v) == (4000, 2000, 40)
-    video = h.dir / "exports" / t.outputs["video"]["filename"]
+    video = S.exports_dir(h) / t.outputs["video"]["filename"]
     assert video.exists() and video.stat().st_size > 1000
     assert [v["label"] for v in t.outputs["videos"]] == ["原唱"] and t.outputs["videos"][0]["url"] == t.outputs["video"]["url"]
     assert re.fullmatch(r".+-karaoke-\d{8}-\d{6}(-\d+)?\.mp4", video.name)  # its own name: later burns never overwrite it

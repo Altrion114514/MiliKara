@@ -2,7 +2,7 @@
 
 import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, applyDesktopUpdate, isDesktopMode, readableError, restartDesktopApp, rollbackDesktopUpdate } from '@/lib/api';
+import { api, applyDesktopUpdate, defaultDirs, isDesktopMode, readableError, restartDesktopApp, rollbackDesktopUpdate } from '@/lib/api';
 import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
 import type { AppSettings, AsrDownloadSource, AsrPresetInfo, FontFamily, Job, KaraokeStyle, StorageInfo } from '@/lib/types';
 import { AsrModelSetupPanel } from '@/components/AsrModelSetupPanel';
@@ -22,7 +22,7 @@ import { HelpButton, resetTips } from '@/components/guide/Help';
 type Simple = AppSettings['simple'];
 
 /** 导出目录: a path box with a browse button; saved on blur and right after picking a folder. */
-function ExportDirInput({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+function ExportDirInput({ value, placeholder, onSave }: { value: string; placeholder?: string; onSave: (v: string) => void }) {
   const [v, setV] = useState(value);
   const commit = (next: string) => {
     const t = next.trim();
@@ -31,7 +31,7 @@ function ExportDirInput({ value, onSave }: { value: string; onSave: (v: string) 
   return (
     <DirInput value={v} onChange={setV} onBlur={() => commit(v)}
       onPicked={(p) => commit(p)}
-      placeholder="例如 C:\Users\me\Documents\My Workspace\karaoke\Video" ariaLabel="导出目录" />
+      placeholder={placeholder ?? '例如 C:\\Users\\me\\Documents\\My Workspace\\karaoke\\Video'} ariaLabel="导出目录" />
   );
 }
 
@@ -78,6 +78,11 @@ export function SimpleSettings() {
   const info = useApp((s) => s.info);
   const [retrying, setRetrying] = useState(false);
   const [tab, setTabState] = useState<Tab>(storedTab);
+  // the 导出目录 placeholder shows the default folder; fetched only for that tab
+  const [defaultExportDir, setDefaultExportDir] = useState('');
+  useEffect(() => {
+    if (tab === 'output') void defaultDirs().then((d) => setDefaultExportDir(d.video), () => undefined);
+  }, [tab]);
   const root = useRef<HTMLDivElement>(null);
   const setTab = (t: Tab) => {
     if (t === tab) return;
@@ -272,8 +277,9 @@ export function SimpleSettings() {
                     label="使用显卡编码（更快）" />
                   <p className="mt-1 text-xs text-muted">有可用的显卡编码器（NVIDIA / Intel / AMD，Mac 上烧录进视频时）就用它，否则或失败时自动改用 CPU。对画质不满意可以关掉。详细模式导出的视频也使用这个设置。</p>
                 </div>
-                <Field label="导出目录" hint="留空 = 每个项目自己的 exports 文件夹（~/.kara_align/projects/<项目>/exports）。设置后所有项目的导出视频和混音都写进这个目录。">
+                <Field label="导出目录" hint={`留空 = MiliKara 文件夹下的 Video${defaultExportDir ? `（${defaultExportDir}）` : ''}，导出时自动创建。设置后所有项目的导出视频和混音都写进你填的目录。`}>
                   <ExportDirInput key={`e-${settings.export_dir}`} value={settings.export_dir ?? ''}
+                    placeholder={defaultExportDir ? `默认：${defaultExportDir}` : undefined}
                     onSave={(v) => void run(() => saveSettings({ export_dir: v }), '保存设置失败')} />
                 </Field>
               </CardBody>

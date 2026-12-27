@@ -104,7 +104,7 @@ def test_picture_background_is_burned_under_the_subtitles(tmp_path):
     frame = Image.open(__import__("io").BytesIO(png)).convert("RGB")
     assert frame.size == (1920, 1440) and frame.getpixel((10, 10))[0] > 150  # the red picture, not black
     out = S.karaoke_burn(h)
-    info = probe_media(h.dir / "exports" / out["filename"])
+    info = probe_media(S.exports_dir(h) / out["filename"])
     assert (info["width"], info["height"]) == (1920, 1440) and info["has_audio"]
     assert abs(info["duration_ms"] - 5000) < 300  # the song's length, not the picture's
     # "black" still gives black; removing the background goes back to it
@@ -125,7 +125,7 @@ def test_background_video_is_padded_with_black_around_its_content(tmp_path):
     content = S.karaoke_preview(h, 800, background_offset_s=-0.5)
     assert np.asarray(Image.open(__import__("io").BytesIO(content)).convert("RGB")).mean() > 10
     out = S.karaoke_burn(h, audio="original", background_offset_s=-0.5)
-    output = h.dir / "exports" / out["filename"]
+    output = S.exports_dir(h) / out["filename"]
     info = probe_media(output)
     assert (info["width"], info["height"]) == (1920, 1080) and info["has_audio"]
     assert abs(info["duration_ms"] - 5000) < 300
@@ -363,7 +363,7 @@ def test_background_stretch_retimes_the_burned_picture(tmp_path):
     S.set_background(h, flash)
 
     out = S.karaoke_burn(h, audio="original", background_stretch=2.0)
-    path = h.dir / "exports" / out["filename"]
+    path = S.exports_dir(h) / out["filename"]
     info = probe_media(path)
     assert abs(info["duration_ms"] - 5000) < 300  # still the song's length
 
@@ -404,7 +404,7 @@ def test_task_with_audio_and_background(tmp_path, monkeypatch):
     assert t.status == "succeeded", (t.error, t.detail)
     h = q.ws.get(t.project_id)
     assert h.project.background is not None and h.project.background.filename == "bg.png"
-    info = probe_media(h.dir / "exports" / t.outputs["video"]["filename"])
+    info = probe_media(S.exports_dir(h) / t.outputs["video"]["filename"])
     assert (info["width"], info["height"]) == (1080, 1920)  # the portrait picture's frame
     q.shutdown()
 

@@ -4,7 +4,9 @@ Layout of a project directory::
 
     <dir>/project.json      user data (lyrics, calibration, AI round trips, results …)
     <dir>/assets/<sha>.ext  audio referenced by content hash
-    <dir>/exports/          files written by export commands
+
+Exports go to the ``Video`` folder in the MiliKara folder (:func:`app_dir`), downloads of the
+工具箱 to ``Source`` next to it — not into the project folders.
 
 Caches (emissions, separation) live under :func:`cache_dir` and are never part
 of a project; clearing them never loses user data.
@@ -267,6 +269,17 @@ def projects_root() -> Path:
     if not p.is_dir():
         p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def app_dir() -> Path:
+    """The MiliKara folder itself (a source checkout or an unpacked app): where the user-facing
+    ``Source`` (downloads) and ``Video`` (exports) folders live, next to the app.  A pip-installed
+    package's site-packages is not it — then (and when ``KARA_ALIGN_HOME`` is set) the user folder
+    ``~/.kara_align`` is used instead."""
+    if os.environ.get("KARA_ALIGN_HOME"):
+        return home_dir()
+    app = Path(__file__).resolve().parents[2]
+    return app if (app / "pyproject.toml").exists() or (app / "models").is_dir() else home_dir()
 
 
 def is_sha256(value: object) -> bool:

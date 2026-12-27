@@ -70,7 +70,7 @@ def test_video_upload_extracts_audio_and_export_keeps_sync(tmp_path):
     S.add_audio(h, tmp_path / "inst.wav", "instrumental")
 
     out = S.export_video(h, {"vocal_keep_pct": 100, "instrumental_pct": 100})
-    path = h.dir / "exports" / out["filename"]
+    path = S.exports_dir(h) / out["filename"]
     assert path.suffix == ".mp4"
     info = probe_media(path)
     assert info["has_video"] and info["video_codec"] == "h264"  # picture copied
@@ -80,7 +80,7 @@ def test_video_upload_extracts_audio_and_export_keeps_sync(tmp_path):
     assert abs(after - before) < 0.025, (before, after)
 
     quiet = S.export_video(h, {"vocal_keep_pct": 0, "instrumental_pct": 100})
-    y, _ = load_audio(h.dir / "exports" / quiet["filename"], mono=True)
+    y, _ = load_audio(S.exports_dir(h) / quiet["filename"], mono=True)
     assert np.max(np.abs(y)) < 0.01  # vocals removed
 
 

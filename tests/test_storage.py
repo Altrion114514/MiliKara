@@ -33,6 +33,9 @@ def _setup(tmp_path, monkeypatch):
     S.add_audio(h, _wav(tmp_path / "a.wav"), "original")
     S.add_audio(h, _wav(tmp_path / "v.wav", seed=1), "vocals")
     S.add_audio(h, _wav(tmp_path / "i.wav", seed=2), "instrumental")
+    from kara_align import settings as AS
+
+    AS.update({"export_dir": str(h.dir / "exports")})  # a custom folder inside the project
     (h.dir / "exports").mkdir(exist_ok=True)
     (h.dir / "exports" / "song-karaoke.mp4").write_bytes(b"v" * 5000)
     (h.dir / "exports" / "song-mix.flac").write_bytes(b"m" * 3000)

@@ -3,8 +3,8 @@
 // A page in both modes (详细模式 sidebar, 极简模式 nav) rather than a modal, so the run log stays visible.
 
 import { Link2, Video } from 'lucide-react';
-import { useState } from 'react';
-import { downloadVideo } from '@/lib/api';
+import { useEffect, useState } from 'react';
+import { downloadVideo, defaultDirs } from '@/lib/api';
 import { fmtBytes } from '@/lib/format';
 import { run, toast } from '@/store/app';
 import { Button, Field, Input, Select } from '@/components/ui';
@@ -15,7 +15,12 @@ const DIR_KEY = 'milikara.toolsDownloadDir';
 
 export function ToolsPanel() {
   const [dir, setDir] = useState(() => localStorage.getItem(DIR_KEY) ?? '');
+  const [defaultDir, setDefaultDir] = useState('');
   const saveDir = dir.trim();
+
+  useEffect(() => {
+    void defaultDirs().then((d) => setDefaultDir(d.source), () => undefined);
+  }, []);
 
   const changeDir = (v: string) => {
     setDir(v);
@@ -31,9 +36,9 @@ export function ToolsPanel() {
         </p>
       </div>
       <div className="space-y-5">
-        <Field label="保存位置" hint="视频下载和 NCM 转换都保存到这里；留空则保存到默认的 Source 文件夹">
+        <Field label="保存位置" hint={`视频下载和 NCM 转换都保存到这里；留空则保存到默认的 Source 文件夹${defaultDir ? `（${defaultDir}）` : ''}，不存在时会自动创建`}>
           <DirInput value={dir} onChange={changeDir}
-            placeholder="默认：Source 文件夹" ariaLabel="保存位置" />
+            placeholder={defaultDir ? `默认：${defaultDir}` : '默认：Source 文件夹'} ariaLabel="保存位置" />
         </Field>
         <section className="space-y-2">
           <h4 className="text-[13px] font-semibold">视频下载</h4>

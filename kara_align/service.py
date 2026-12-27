@@ -3222,14 +3222,30 @@ def mix_bus_gain(h: ProjectHandle, settings: dict) -> dict:
 
 
 def exports_dir(h: ProjectHandle) -> Path:
-    """Where exports are written and listed: the app-wide custom folder (settings export_dir) when
-    set, else the project's own exports folder."""
+    """Where exports are written and listed: the custom folder (settings export_dir) when set,
+    else the ``Video`` folder in the MiliKara folder (``store.app_dir``).  Files an older version
+    put in the project's own ``exports`` / ``Video`` folder are moved there on first access."""
     from . import settings as app_settings
 
     d = app_settings.load().export_dir
     if d:
         return Path(d)
-    return h.dir / "exports"
+    video = store.app_dir() / "Video"
+    for legacy in (h.dir / "exports", h.dir / "Video"):
+        if not legacy.is_dir() or legacy == video:
+            continue
+        video.mkdir(parents=True, exist_ok=True)
+        for f in legacy.iterdir():
+            try:
+                if not (video / f.name).exists():
+                    f.rename(video / f.name)
+            except OSError:
+                pass  # locked / cross-device: the file stays in the legacy folder
+        try:
+            legacy.rmdir()  # only goes away when fully moved
+        except OSError:
+            pass
+    return video
 
 
 def export_path(h: ProjectHandle, base: str, ext: str) -> Path:

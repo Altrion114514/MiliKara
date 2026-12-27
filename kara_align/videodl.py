@@ -10,9 +10,11 @@ KINDS = ("video", "audio")
 MAX_DURATION_S = 60 * 60  # refuse anything longer: it is saved to disk directly
 
 
-def default_dir(home: Path) -> Path:
-    """The default download folder: ``Source`` next to the projects folder."""
-    return Path(home) / "Source"
+def default_dir() -> Path:
+    """The default download folder: ``Source`` in the MiliKara folder (see store.app_dir)."""
+    from .project import store
+
+    return store.app_dir() / "Source"
 
 
 class VideoDownloadError(Exception):
@@ -37,6 +39,12 @@ def download(url: str, kind: Literal["video", "audio"], dest_dir: Path) -> tuple
     if kind not in KINDS:
         raise VideoDownloadError("kind 只能是 video 或 audio")
     try:
+        from .ffdl import ensure_ffmpeg
+
+        ffmpeg_dir = str(Path(ensure_ffmpeg()).parent)  # yt-dlp merges / converts with it
+    except Exception as e:
+        raise VideoDownloadError(f"{e}") from None
+    try:
         dest_dir.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise VideoDownloadError(f"无法创建保存文件夹：{e}") from None
@@ -52,6 +60,7 @@ def download(url: str, kind: Literal["video", "audio"], dest_dir: Path) -> tuple
         "socket_timeout": 30,
         "retries": 3,
         "windowsfilenames": True,
+        "ffmpeg_location": ffmpeg_dir,
     }
     if kind == "audio":
         opts["format"] = "bestaudio/best"

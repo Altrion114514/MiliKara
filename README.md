@@ -55,6 +55,8 @@
 
 ## 安装
 
+**桌面安装版**　若所选版本提供安装包，Windows 请将同一版本、同一显卡类型的 `.exe` 和全部配套 `.bin` 分卷放在同一目录，校验后运行 `.exe`。苹果芯片 Mac 打开 `.dmg`，把 MiliKara 拖到「应用程序」。系统要求及分卷合并方法以该版本的发布说明为准。
+
 **Windows 离线版**：在 Releases 里下载 `MiliKara-…-windows-x64-cpu.7z`（CPU 版）、`…-cuda.7z`（NVIDIA 显卡版，需要 570 或更新的驱动）或 `…-rocm.7z`（AMD 显卡版，v1.2.0 起：Radeon RX 6800 / 6900、RX 7000 / 9000 系列，以及 Ryzen 的 780M / 760M、Ryzen AI 300 系列和 Ryzen AI Max 核显，请把显卡驱动更新到最新）。超过 2 GB 时分成 `.7z.001`、`.7z.002`… 几个分卷，需要全部下载。用 7-Zip 解压，双击 `MiliKara.bat`。自带 Python、依赖、ffmpeg 和两个默认模型，不需要联网。
 
 **macOS 离线版**（Apple 芯片，macOS 14.8.5 或更新）：下载 `MiliKara-…-macos-arm64.zip`，解压后第一次在访达里右键点 `MiliKara.command` →“打开”，以后双击即可。
@@ -63,7 +65,7 @@
 
 离线版都由 GitHub Actions 构建（`.github/workflows/windows-package.yml`、`macos-package.yml`；打包脚本在 `packaging/`）。
 
-**从源码安装**：需要 Python 3.11+、[uv](https://docs.astral.sh/uv/)，以及带 libass 的 `ffmpeg`（macOS：`brew install ffmpeg-full`）。目前主要在 macOS（Apple 芯片）上使用和测试；Linux / Windows 上可以用 CPU、NVIDIA 显卡或 AMD 显卡（见下）运行。
+**从源码安装**：需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。`ffmpeg` 找不到时会自动下载一份静态构建（含 libass）到 `~/.kara_align/bin`，也可以用 `KARA_ALIGN_FFMPEG` 指定或自行安装（macOS：`brew install ffmpeg-full`）。目前主要在 macOS（Apple 芯片）上使用和测试；Linux / Windows 上可以用 CPU、NVIDIA 显卡或 AMD 显卡（见下）运行。
 
 ```bash
 git clone <仓库地址> MiliKara && cd MiliKara
@@ -105,7 +107,7 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 ## 改动摘要
 
-**Windows 和 Mac 都有独立桌面版了。** 安装 [R12 预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12) 后，双击图标就能离线分离人声、对齐歌词，无需另开浏览器或安装 Python。还修复了取消分离后重试失败、显卡出错时误提示重新下载模型等问题。
+**Windows 和 Mac 都有独立桌面版了。** 安装桌面版后，双击图标就能离线分离人声、对齐歌词，无需另开浏览器或安装 Python。还修复了取消分离后重试失败、显卡出错时误提示重新下载模型等问题。
 
 相比原版，本分支新增了以下实用功能（全部在网页界面点选即可，无需敲命令）：
 
@@ -121,7 +123,6 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 ### Akira's PR 第03批改动（2026-12-28）
 
 - **双击图标启动**　Windows 可从开始菜单打开 MiliKara，Mac 可把磁盘映像里的 MiliKara 拖到「应用程序」。导出时可以直接选择保存位置，任务没做完就关窗口时会先提醒。
-- **选对安装包**　Windows 在 [R12 下载页](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)按显卡选 NVIDIA 或 AMD 版，把安装程序和三个分卷放在同一目录，校验后运行安装程序。苹果芯片 Mac 需要 macOS 27.2 或更新版本，按页面说明合并并校验 DMG 或 ZIP 的两卷即可。
 - **第一次分离也能离线用**　安装包已带上「只消主唱、保留和声」的默认分离模型和歌词对齐模型，第一次制作时不用再等默认模型下载。
 - **取消后能接着做**　修复了 Windows 上取消整首分离或局部二次分离预览后，临时文件被占用、影响下次重试的问题。试听原曲时，换一组人声和伴奏也不会打断播放。
 - **显卡出错时提示更准确**　自动模式下，部分 AMD 显卡故障会改用 CPU 重试并显示处理状态。NVIDIA 显卡加载模型失败或 Mac 加载时内存不足，会提示具体原因，避免误删模型再下载。
@@ -133,6 +134,28 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
   <img src="docs/images/changelog/windows-desktop-start.png" alt="Windows 桌面版的制作页，可选择模式、放入视频或音频并填写歌词" width="860">
   <br>
   <sub>Windows 桌面版的「制作」页，可直接放入视频或音频并填写歌词。</sub>
+</p>
+
+</details>
+
+### Nagimagi's PR 第08批改动（2026-12-22）
+
+- **没装 ffmpeg 也能直接用**（`ffdl.py`、`audio/io.py`、`videodl.py`、`server.py`）：本地源码运行找不到 ffmpeg 时会自动下载一份静态构建（含 libass 字幕渲染；Windows 用 BtbN builds，macOS 用 evermeet.cx，Linux 用 johnvansickle），放在 `~/.kara_align/bin`，只下载一次；启动服务时也会在后台预下载。视频下载不再因为缺 ffmpeg 报 "merging of multiple formats but ffmpeg is not installed"。
+- **下载和导出的位置固定、看得见**（`store.app_dir()`、`videodl.py`、`service.py`、`storage.py`、`ToolsPanel.tsx`、`SimpleSettings.tsx`）：工具箱下载默认存到 MiliKara 文件夹下的 `Source`，导出视频默认存到 MiliKara 文件夹下的 `Video`（不再藏在每个项目各自的文件夹里），两个输入框的 placeholder 直接显示完整默认路径；旧版本写在项目里的 `exports/` 会在首次访问时自动搬进 `Video/`。设置了「导出目录」时仍优先用你填的目录。
+
+<details>
+<summary>截图（2 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/tools-source-dir.png" alt="工具箱：保存位置的 placeholder 显示默认路径 MiliKara\Source，留空时自动创建" width="860">
+  <br>
+  <sub>工具箱的保存位置直接显示默认路径（MiliKara 文件夹下的 Source），留空时自动创建</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/changelog/settings-export-dir.png" alt="设置 - 输出视频：导出目录的 placeholder 显示默认路径 MiliKara\Video，导出时自动创建" width="860">
+  <br>
+  <sub>设置 → 输出视频的导出目录直接显示默认路径（MiliKara 文件夹下的 Video），导出时自动创建</sub>
 </p>
 
 </details>

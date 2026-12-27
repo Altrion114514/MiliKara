@@ -173,8 +173,12 @@ def project_usage(h) -> dict:
     if getattr(p, "background", None) is not None:
         add("background", p.background.path)
     exports = []
-    ex = h.dir / "exports"
-    if ex.is_dir():
+    from .service import exports_dir  # late: service imports this module at load time
+
+    ex = exports_dir(h)
+    # only a folder inside the project belongs to it; the shared MiliKara/Video folder
+    # (or a custom one) is not counted under every project
+    if store.inside(h.dir, ex) and ex.is_dir():
         for f in ex.iterdir():
             if f.is_file() and not f.name.startswith("."):
                 exports.append({"filename": f.name, "size": f.stat().st_size, "modified": f.stat().st_mtime})
@@ -205,9 +209,13 @@ def drop_stems(h, asset_ids: Optional[Iterable[str]] = None) -> int:
 
 def drop_exports(h, names: Optional[Iterable[str]] = None) -> int:
     """Remove exported files (all of them, or the ones named)."""
-    ex = h.dir / "exports"
+    from .service import exports_dir  # late: service imports this module at load time
+
+    ex = exports_dir(h)
     if not ex.is_dir():
         return 0
+    if not store.inside(h.dir, ex) and names is None:
+        return 0  # the shared MiliKara/Video folder is never wiped from one project's page
     wanted = None if names is None else {Path(n).name for n in names}
     freed = 0
     for f in list(ex.iterdir()):
