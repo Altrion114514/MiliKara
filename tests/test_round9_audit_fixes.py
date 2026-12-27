@@ -686,4 +686,3 @@ def test_p3_2_milikara_bat_install_modes_via_cmd(tmp_path):
         else:
             assert "BUNDLED=[]" in out, (case, out)
             assert f"MODELS=[{app / 'models'}]" in out, (case, out)
-
