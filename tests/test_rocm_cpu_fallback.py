@@ -2571,11 +2571,14 @@ def test_rocm_bad_raw_segment_contract_enters_recovery_before_stitching(
     monkeypatch.setenv("KARA_FAKE_MODE", f"gpu_bad_logp_{bad}")
     backend = _new_backend(snapshot)
     notices: list[dict] = []
-    progress: list[float] = []
+    progress: list[tuple[str | None, float]] = []
+
+    def record(fraction, message="", phase=None):
+        progress.append((phase, fraction))
 
     with notice_scope(notices.append):
         emission = backend.emissions(
-            _audio(), origin_samples=41, cancel=CancelToken(), progress=progress.append,
+            _audio(), origin_samples=41, cancel=CancelToken(), progress=record,
         )
 
     assert emission.logp.dtype == np.float32
@@ -2585,7 +2588,13 @@ def test_rocm_bad_raw_segment_contract_enters_recovery_before_stitching(
     assert notices[-1]["state"] == "resolved"
     assert "failed" not in [n["state"] for n in notices]
     assert len({n["id"] for n in notices}) == 1
-    assert progress and 0 < progress[0] < progress[-1] == 1.0
+    # The parent may observe the CPU worker's starting phase at 0.0 or
+    # poll later. No progress from the rejected GPU segment may leak out.
+    assert progress and progress[-1] == ("done", 1.0)
+    assert any(0 < value < 1 for _, value in progress[:-1])
+    for phase, value in progress[:-1]:
+        assert phase in {"starting", "loading", "inferencing", "committing", "done"}
+        assert 0 <= value < 1 and (value > 0 or phase == "starting")
     assert backend._last_actual_device == "cpu"
     events = fake_ml.events()
     gpu_forwards = [
