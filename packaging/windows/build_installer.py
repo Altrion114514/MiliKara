@@ -61,7 +61,19 @@ def ensure_icon() -> Path:
     raise SystemExit(f"missing icon.ico (run packaging/icons/build_icons.py first): {ico}")
 
 
-def build_installer(app_dir: Path, out_dir: Path, *, version: str, variant: str) -> list[Path]:
+def default_lzma_threads() -> int:
+    return min(24, max(2, os.cpu_count() or 4))
+
+
+def build_installer(
+    app_dir: Path,
+    out_dir: Path,
+    *,
+    version: str,
+    variant: str,
+    lzma_threads: int | None = None,
+    lzma_block_kb: int = 32768,
+) -> list[Path]:
     app_dir = app_dir.resolve()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -72,6 +84,8 @@ def build_installer(app_dir: Path, out_dir: Path, *, version: str, variant: str)
     iss = HERE / "milikara.iss"
     ico = ensure_icon()
     base_name = f"MiliKara-{version}-windows-x64-{variant}-setup"
+    threads = max(1, min(256, lzma_threads if lzma_threads is not None else default_lzma_threads()))
+    block_kb = max(4096, int(lzma_block_kb))
 
     def _run_iscc(force_spanning: bool) -> list[Path]:
         for old in out_dir.glob(f"{base_name}*"):
@@ -88,7 +102,7 @@ def build_installer(app_dir: Path, out_dir: Path, *, version: str, variant: str)
             )
             cmd = [
                 str(iscc),
-                "/Q",
+                "/Qp",
                 f"/DMyAppVersion={version}",
                 f"/DMyAppVersionNumeric={numeric_version(version)}",
                 f"/DMyVariant={variant}",
@@ -98,6 +112,8 @@ def build_installer(app_dir: Path, out_dir: Path, *, version: str, variant: str)
                 f"/DMyOutputBaseName={base_name}",
                 f"/DMyIconFile={ico}",
                 f"/DForceSpanning={'1' if force_spanning else '0'}",
+                f"/DMyLzmaBlockThreads={threads}",
+                f"/DMyLzmaBlockSize={block_kb}",
                 str(iss),
             ]
             print("==> Running Inno Setup:", " ".join(cmd), flush=True)
@@ -132,8 +148,17 @@ def main() -> None:
     ap.add_argument("out_dir")
     ap.add_argument("--version", required=True)
     ap.add_argument("--variant", choices=["cpu", "cuda", "rocm"], required=True)
+    ap.add_argument("--lzma-threads", type=int, default=None, help="Inno Setup LZMANumBlockThreads (default: min(24, cpu_count))")
+    ap.add_argument("--lzma-block-kb", type=int, default=32768, help="Inno Setup LZMABlockSize in KiB (default: 32768)")
     args = ap.parse_args()
-    build_installer(Path(args.app_dir), Path(args.out_dir), version=args.version, variant=args.variant)
+    build_installer(
+        Path(args.app_dir),
+        Path(args.out_dir),
+        version=args.version,
+        variant=args.variant,
+        lzma_threads=args.lzma_threads,
+        lzma_block_kb=args.lzma_block_kb,
+    )
 
 
 if __name__ == "__main__":

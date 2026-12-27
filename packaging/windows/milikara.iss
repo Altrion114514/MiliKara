@@ -28,6 +28,12 @@
 #ifndef ForceSpanning
   #define ForceSpanning "0"
 #endif
+#ifndef MyLzmaBlockThreads
+  #define MyLzmaBlockThreads "4"
+#endif
+#ifndef MyLzmaBlockSize
+  #define MyLzmaBlockSize "32768"
+#endif
 
 [Setup]
 AppId={{8D4F6E2A-5B91-4C7E-9A34-61F02C9E1B45}
@@ -53,9 +59,12 @@ WizardStyle=modern
 DisableProgramGroupPage=yes
 CloseApplications=yes
 Compression=lzma2/fast
+CompressionThreads=auto
 SolidCompression=no
 LZMAUseSeparateProcess=yes
-LZMADictionarySize=65536
+LZMADictionarySize=32768
+LZMABlockSize={#MyLzmaBlockSize}
+LZMANumBlockThreads={#MyLzmaBlockThreads}
 #if (MyVariant != "cpu") || (ForceSpanning == "1")
 DiskSpanning=yes
 DiskSliceSize=1990000000
