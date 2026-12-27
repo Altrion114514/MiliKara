@@ -2449,7 +2449,7 @@ def _pitch_down(x: np.ndarray, sr: int, semitones: int) -> tuple[np.ndarray, int
     return resample(x, sr, shifted_sr), shifted_sr
 
 
-def separate(original_path, out_dir, preset: str = "melband-roformer", cancel=None,
+def separate(original_path, out_dir, preset: str = "karaoke-roformer", cancel=None,
              progress: Optional[Callable[[float, str], None]] = None, *, stall_s: Optional[float] = None,
              python: Optional[str] = None, device: str = "auto") -> SeparationOutput:
     """Separate ``original_path`` into vocals / instrumental WAVs in ``out_dir``.

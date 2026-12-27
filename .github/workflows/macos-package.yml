@@ -141,14 +141,14 @@ jobs:
         uses: actions/cache@v4
         with:
           # alignment model revision + separation model file: change the key when either changes
-          key: kirakara-models-macos-v1-2ab2b5f4-melband3005
+          key: kirakara-models-macos-v2-2ab2b5f4-karaoke-aufr33
           path: ${{ env.APP }}/models
 
       - name: Models (download when not cached)
         run: |
           set -euo pipefail
           export PATH="$APP/ffmpeg/bin:$PATH"  # audio-separator checks for ffmpeg
-          if [ ! -f "$APP/models/separation/model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt" ]; then
+          if [ ! -f "$APP/models/separation/mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt" ]; then
             "$APP/python/bin/python3" packaging/fetch_models.py "$APP/models"
           fi
           find "$APP/models" -type f -exec ls -l {} + | awk '{print $5, $9}'

@@ -702,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", choices=["original", "vocals", "instrumental"], default="original")
 
     p = add("separate", cmd_separate, "人声分离（需要 milikara[separation]）")
-    p.add_argument("--preset", default="melband-roformer", choices=_preset_names(),
+    p.add_argument("--preset", default="karaoke-roformer", choices=_preset_names(),
                    help="分离预设（kara-align backends 列出说明）")
     p.add_argument("--device", choices=["auto", "cpu"], default="auto",
                    help="auto 使用 GPU/MPS（若可用）；cpu 更慢但可避开部分环境下的 MPS 卡死")

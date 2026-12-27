@@ -194,7 +194,7 @@ jobs:
         uses: actions/cache@v4
         with:
           # alignment model revision + separation model file: change the key when either changes
-          key: kirakara-models-v2-2ab2b5f4-melband3005
+          key: kirakara-models-v3-2ab2b5f4-karaoke-aufr33
           path: ${{ env.APP }}\models
           enableCrossOsArchive: false
 
@@ -202,7 +202,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:PATH = "$env:APP\ffmpeg\bin;$env:PATH"  # audio-separator checks for ffmpeg
-          if (-not (Test-Path "$env:APP\models\separation\model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt")) {
+          if (-not (Test-Path "$env:APP\models\separation\mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt")) {
             & "$env:APP\python\python.exe" packaging/fetch_models.py "$env:APP\models"
           }
           Get-ChildItem -Recurse -File "$env:APP\models" | Format-Table Length, FullName -AutoSize

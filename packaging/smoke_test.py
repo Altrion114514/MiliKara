@@ -208,8 +208,8 @@ def check_desktop_mode(app: Path, work: Path, base_env: dict) -> None:
             raise SystemExit("desktop /api/info did not answer")
         assert info.get("desktop") is True, info
         assert info.get("install_mode") == "installed", info
-        mel = next((p for p in info.get("separation_presets", []) if p["name"] == "melband-roformer"), None)
-        assert mel and mel.get("downloaded") is True, f"bundled separation model not detected: {mel}"
+        karaoke = next((p for p in info.get("separation_presets", []) if p["name"] == "karaoke-roformer"), None)
+        assert karaoke and karaoke.get("downloaded") is True, f"bundled separation model not detected: {karaoke}"
 
         with urllib.request.urlopen(url + "/api/desktop/busy", timeout=5) as r:
             busy = json.loads(r.read())

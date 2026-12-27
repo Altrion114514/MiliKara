@@ -45,7 +45,7 @@ def render_macos_dmg(version: str) -> str:
 
 二、说明
 - 需要：Apple 芯片的 Mac（M1 及以后），macOS 14.8.5（Sonoma）或更新版本（含 macOS 15、26）。
-- 开箱离线可用：应用内已自带 Python 运行环境、ffmpeg（含 libass 字幕渲染）、中日文字体 Noto Sans CJK、彩色 Emoji 字体，以及默认对齐模型和 MelBand RoFormer 人声分离模型。
+- 开箱离线可用：应用内已自带 Python 运行环境、ffmpeg（含 libass 字幕渲染）、中日文字体 Noto Sans CJK、彩色 Emoji 字体，以及默认对齐模型和卡拉OK MelBand RoFormer（karaoke-roformer）人声分离模型。
 - 数据与模型安全保留：你的打轴项目、字幕预设，以及后续在软件里额外下载的其他分离/听音模型均保存在用户目录 ~/.kara_align 下。日后拖入新版 MiliKara.app 覆盖升级时，已有项目和额外下载的 10GB+ 模型均不会丢失。
 - 一键增量热更新：有新版本时，可在软件「设置 → 关于/更新」中点击“一键增量更新”（通常仅需下载约 1 MB 程序包，自动重启生效）。
 - 命令行入口：/Applications/MiliKara.app/Contents/MacOS/milikara-cli --help

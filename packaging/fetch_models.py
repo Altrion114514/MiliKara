@@ -2,7 +2,7 @@
 
 * ``<models>/alignment``: the alignment model in the Hugging Face cache layout (loaded once, so the
   cache also records the optional files the model does not have, which offline loading relies on);
-* ``<models>/separation``: the default separation model (MelBand RoFormer) and audio-separator's
+* ``<models>/separation``: the default separation model (Karaoke MelBand RoFormer) and audio-separator's
   model lists.
 
     python fetch_models.py <models>
@@ -44,7 +44,7 @@ def main() -> None:
     snap = cache / "snapshots" / DEFAULT_REVISION
     assert (snap / "model.safetensors").stat().st_size > 100_000_000, "alignment weights missing"
 
-    preset = next(p for p in PRESETS if p.name == "melband-roformer")
+    preset = next(p for p in PRESETS if p.name == "karaoke-roformer")
     print(f"==> separation model {preset.model_filename}", flush=True)
     import torch
     from audio_separator.separator import Separator
