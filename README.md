@@ -105,6 +105,8 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 ## 改动摘要
 
+**Windows 和 Mac 都有独立桌面版了。** 安装 [R12 预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12) 后，双击图标就能离线分离人声、对齐歌词，无需另开浏览器或安装 Python。还修复了取消分离后重试失败、显卡出错时误提示重新下载模型等问题。
+
 相比原版，本分支新增了以下实用功能（全部在网页界面点选即可，无需敲命令）：
 
 - **找素材与转格式更省事**：新增「工具箱」页，粘贴视频链接就能直接下载 MP4 或提取 MP3；网易云加密的 `.ncm` 音乐可直接转成通用音频；放入解码工具后还能导入菁彩声（AV3A）视频。
@@ -115,6 +117,25 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 <details>
 <summary>展开查看各批次更新记录与界面截图</summary>
+
+### Akira's PR 第03批改动（2026-12-28）
+
+- **双击图标启动**　Windows 可从开始菜单打开 MiliKara，Mac 可把磁盘映像里的 MiliKara 拖到「应用程序」。导出时可以直接选择保存位置，任务没做完就关窗口时会先提醒。
+- **选对安装包**　Windows 在 [R12 下载页](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)按显卡选 NVIDIA 或 AMD 版，把安装程序和三个分卷放在同一目录，校验后运行安装程序。苹果芯片 Mac 需要 macOS 27.2 或更新版本，按页面说明合并并校验 DMG 或 ZIP 的两卷即可。
+- **第一次分离也能离线用**　安装包已带上「只消主唱、保留和声」的默认分离模型和歌词对齐模型，第一次制作时不用再等默认模型下载。
+- **取消后能接着做**　修复了 Windows 上取消整首分离或局部二次分离预览后，临时文件被占用、影响下次重试的问题。试听原曲时，换一组人声和伴奏也不会打断播放。
+- **显卡出错时提示更准确**　自动模式下，部分 AMD 显卡故障会改用 CPU 重试并显示处理状态。NVIDIA 显卡加载模型失败或 Mac 加载时内存不足，会提示具体原因，避免误删模型再下载。
+
+<details>
+<summary>截图（1 张）</summary>
+
+<p align="center">
+  <img src="docs/images/changelog/windows-desktop-start.png" alt="Windows 桌面版的制作页，可选择模式、放入视频或音频并填写歌词" width="860">
+  <br>
+  <sub>Windows 桌面版的「制作」页，可直接放入视频或音频并填写歌词。</sub>
+</p>
+
+</details>
 
 ### Nagimagi's PR 第07批改动（2026-12-19）
 
