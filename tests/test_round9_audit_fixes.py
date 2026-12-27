@@ -506,8 +506,14 @@ def test_p2_9_windows_bootstrap_forwards_interpreter_flags(tmp_path):
         env=dict(os.environ),
         stdout_path=out, stderr_path=err, handshake=True, handshake_timeout_s=20.0,
     )
-    res = rocm_process.terminate_and_reap(worker, timeout_s=10.0)
+    # The handshake confirms the execution PID, not that -c has run or
+    # stdout has been flushed. Do not kill the probe before it reports.
+    try:
+        returncode = worker.proc.wait(timeout=10.0)
+    finally:
+        res = rocm_process.terminate_and_reap(worker, timeout_s=10.0)
     assert res.complete is True
+    assert returncode == 0, err.read_text(encoding="utf-8", errors="replace")
     flags = json.loads(out.read_text(encoding="utf-8").strip())
     assert flags == {"isolated": 1, "no_user_site": 1, "ignore_environment": 1, "safe_path": 1}
 
