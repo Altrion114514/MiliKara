@@ -345,8 +345,9 @@ def test_forced_hip_failure_runs_distinct_cpu_worker_with_bound_receipt_and_aa_s
 
 
 @pytest.mark.parametrize("preset", ["melband-roformer", "demucs-htdemucs"])
+@pytest.mark.parametrize("mutation", ["write", "replace"] if os.name == "posix" else ["write"])
 def test_same_size_model_drift_after_load_is_typed_failure_without_resolved(
-        tmp_path, monkeypatch, preset):
+        tmp_path, monkeypatch, preset, mutation):
     src, out, _sr = _prepare_fake_separation(
         monkeypatch, tmp_path, hip=_STRONG_HIP, cuda=True, mps=False)
     separator = tmp_path / "audio_separator" / "separator.py"
@@ -365,19 +366,25 @@ def test_same_size_model_drift_after_load_is_typed_failure_without_resolved(
         "            target = self.model_dir / (ident + '-001.th')\n"
         "        original = target.read_bytes()\n"
         "        drift = bytes([original[0] ^ 0x5A]) + original[1:]\n"
-        "        os.chmod(target, 0o666)\n"
-        "        try:\n"
-        "            target.write_bytes(drift)\n"
-        "        except PermissionError as lock_exc:\n"
-        "            print('@@SEPARATION_PROVENANCE_ERROR@@' + json.dumps({'stage': 'write_lock', 'detail': str(lock_exc)}), flush=True)\n"
-        "            raise\n"
     )
+    if mutation == "write":
+        # The child's Python guard rejects writes before the OS opens the file.
+        replacement += "        target.write_bytes(drift)\n"
+        expected_error = "write: separation model snapshot write refused"
+    else:
+        # Simulate a POSIX file replacement between the load and its post-load check.
+        replacement += (
+            "        staged = target.with_name(target.name + '.new')\n"
+            "        staged.write_bytes(drift)\n"
+            "        staged.replace(target)\n"
+        )
+        expected_error = "read: separation model snapshot content changed during read"
     assert old in original
     separator.write_text(original.replace(old, replacement), encoding="utf-8")
 
     notices = []
     with notice_scope(notices.append):
-        with pytest.raises(S.SeparationProvenanceError):
+        with pytest.raises(S.SeparationProvenanceError, match=expected_error):
             S.separate(src, out, preset, device="auto")
     assert [n["state"] for n in notices] == ["pending", "active", "failed"]
     assert all(n["state"] != "resolved" for n in notices)
@@ -390,8 +397,6 @@ def test_same_size_model_drift_after_load_is_typed_failure_without_resolved(
     assert not (out / "vocals.wav").exists()
     assert not (out / "instrumental.wav").exists()
 
-    # On Windows, Layer-1 FILE_SHARE_READ blocks in-place mutation during load,
-    # keeping snapshot bytes intact. Separately prove post-child tamper fails verify.
     roots = _raw_manifests(tmp_path / "models")
     assert len(roots) == 1
     snapshot = roots[0]
@@ -401,19 +406,23 @@ def test_same_size_model_drift_after_load_is_typed_failure_without_resolved(
     else:
         source_weight = tmp_path / "models" / _PRIMARY_MEL
         copied_weight = snapshot["dir"] / _PRIMARY_MEL
-    source_bytes, copied_bytes = source_weight.read_bytes(), copied_weight.read_bytes()
+    bound = S.ModelSnapshot(
+        digest=snapshot["digest"], model_filename=snapshot["manifest"]["model_filename"],
+        model_dir=str(snapshot["dir"]), manifest=snapshot["manifest"],
+    )
+    source_bytes = source_weight.read_bytes()
+    if mutation == "write":
+        assert copied_weight.read_bytes() == source_bytes
+        assert S.verify_model_snapshot(bound) == bound.manifest
+        # With the worker gone, deliberately introduce the same-size change.
+        copied_weight.chmod(copied_weight.stat().st_mode | stat.S_IWUSR)
+        copied_weight.write_bytes(bytes([source_bytes[0] ^ 0x5A]) + source_bytes[1:])
+    copied_bytes = copied_weight.read_bytes()
     assert len(source_bytes) == len(copied_bytes)
-    if os.name == "nt":
-        assert source_bytes == copied_bytes
-        os.chmod(copied_weight, 0o666)
-        copied_weight.write_bytes(bytes([copied_bytes[0] ^ 0x5A]) + copied_bytes[1:])
-    else:
-        assert source_bytes != copied_bytes
+    assert source_bytes != copied_bytes
+    assert source_weight.read_bytes() == source_bytes
     with pytest.raises(S.SeparationProvenanceError):
-        S.verify_model_snapshot(S.ModelSnapshot(
-            digest=snapshot["digest"], model_filename=snapshot["manifest"]["model_filename"],
-            model_dir=str(snapshot["dir"]), manifest=snapshot["manifest"],
-        ))
+        S.verify_model_snapshot(bound)
 
     # A failed tampered attempt must not poison the next job's fresh read of A.
     S._remove_tree(S.snapshot_cache_dir())
