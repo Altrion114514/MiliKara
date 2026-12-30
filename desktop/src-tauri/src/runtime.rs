@@ -1,5 +1,5 @@
 use super::*;
-use std::process::ChildStdout;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 #[derive(Deserialize)]
 pub(super) struct Selection {
@@ -117,55 +117,134 @@ pub(super) fn check(rt: &RuntimeLayout, force: bool) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub(super) fn broker_timeout(default_secs: u64) -> Duration {
+    if let Ok(raw) = env::var("MILIKARA_BROKER_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return Duration::from_secs(secs.clamp(2, 600));
+        }
+    }
+    Duration::from_secs(default_secs)
+}
+
 // Keep the profile lock across the 42 transition. Only the trusted CPU broker reads
 // the selection file. No filesystem-supplied command or overlay participates.
 pub(super) struct Broker {
     child: Child,
-    output: BufReader<ChildStdout>,
+    rx: Receiver<Result<String, String>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 impl Broker {
     pub fn open(rt: &RuntimeLayout, force: bool) -> Result<Self, String> {
         let mut cmd = base(rt);
         cmd.arg("broker");
         if force { cmd.arg("--force-cpu"); }
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| e.to_string())?;
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, output })
+        Ok(Self::from_child(child))
+    }
+
+    fn from_child(mut child: Child) -> Self {
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
+        let err_sink = Arc::clone(&stderr_tail);
+        thread::spawn(move || drain_lines(stderr, err_sink));
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        Self { child, rx, stderr_tail }
     }
 
     pub fn send(&mut self, action: &str) -> Result<(), String> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{action}").map_err(|e| e.to_string())
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| "运行环境管理进程输入已关闭".to_string())?;
+        writeln!(stdin, "{action}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
     }
 
-    fn line(&mut self) -> Result<String, String> {
-        let mut line = String::new();
-        if self.output.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            let mut msg = String::new();
-            let _ = self.child.stderr.as_mut().unwrap().read_to_string(&mut msg);
-            return Err(format!("内置 CPU 管理进程退出。请关闭其他实例或修复安装。\n{msg}"));
+    fn wait_bounded(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            thread::sleep(rem.min(Duration::from_millis(50)));
         }
-        Ok(line)
+    }
+
+    fn terminate_bounded(&mut self, grace: Duration) {
+        self.child.stdin.take();
+        if self.wait_bounded(grace).is_some() {
+            return;
+        }
+        let pid = self.child.id();
+        kill_process_tree(pid);
+        let _ = self.child.kill();
+        let _ = self.wait_bounded(Duration::from_secs(2));
+    }
+
+    fn line_with_timeout(&mut self, timeout: Duration, stage: &str) -> Result<String, String> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => Ok(line),
+            Ok(Err(err)) => {
+                self.terminate_bounded(Duration::from_secs(3));
+                let msg = collect_logs(&self.stderr_tail);
+                Err(format!("读取内置 CPU 管理进程输出失败（{stage}）：{err}\n{msg}"))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = self.wait_bounded(Duration::from_secs(3));
+                let msg = collect_logs(&self.stderr_tail);
+                Err(format!("内置 CPU 管理进程退出（{stage}）。请关闭其他实例或修复安装。\n{msg}"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.terminate_bounded(Duration::from_secs(3));
+                let msg = collect_logs(&self.stderr_tail);
+                Err(format!("内置 CPU 管理进程在 {stage} 阶段超时（{} 秒）。请检查磁盘占用或关闭其他实例后重试。\n{msg}", timeout.as_secs()))
+            }
+        }
     }
 
     pub fn select(&mut self) -> Result<Selection, String> {
-        serde_json::from_str(&self.line()?).map_err(|_| "运行环境响应无效".to_string())
+        let line = self.line_with_timeout(broker_timeout(180), "select")?;
+        serde_json::from_str(&line).map_err(|_| "运行环境响应无效".to_string())
     }
 
     pub fn commit(&mut self) -> Result<(), String> {
         self.send("commit")?;
-        if self.line()?.trim() != "committed" { return Err("运行环境提交失败".into()); }
+        if self.line_with_timeout(broker_timeout(15), "commit")?.trim() != "committed" {
+            return Err("运行环境提交失败".into());
+        }
         Ok(())
     }
 }
 impl Drop for Broker {
     fn drop(&mut self) {
-        self.child.stdin.take();
-        let _ = self.child.wait();
+        self.terminate_bounded(Duration::from_secs(3));
     }
 }
 
-#[cfg(all(test, windows))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LaunchOutcome {
     Committed,
@@ -173,7 +252,6 @@ pub(super) enum LaunchOutcome {
     Fail(String),
 }
 
-#[cfg(all(test, windows))]
 pub(super) fn decide_launch_outcome(
     ready: bool,
     selection: &Selection,
@@ -313,5 +391,80 @@ mod tests {
         assert!(drain_job_and_child(job, &mut hang).is_ok());
         close_job(job);
         assert_eq!(decide_launch_outcome(ready_hang, &gpu_sel, false, "timeout"), LaunchOutcome::RecoverOnce);
+    }
+
+    #[test]
+    fn broker_times_out_and_reaps_hanging_child() {
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut broker = Broker::from_child(child);
+        let started = Instant::now();
+        let res = broker.line_with_timeout(Duration::from_millis(400), "select");
+        assert!(res.is_err() && res.unwrap_err().contains("超时"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(broker.child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn broker_drains_large_stderr_without_deadlock() {
+        #[cfg(windows)]
+        let child = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.WriteLine('E' * 80000); [Console]::Out.WriteLine('{\"ok\":true}')",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("sh")
+            .args(["-c", "python3 -c \"import sys; sys.stderr.write('E'*80000+'\\n'); sys.stderr.flush(); print('{\\\"ok\\\":true}')\""])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut broker = Broker::from_child(child);
+        let line = broker.line_with_timeout(Duration::from_secs(10), "select").unwrap();
+        assert_eq!(line.trim(), "{\"ok\":true}");
+    }
+
+    #[test]
+    fn http_request_enforces_total_deadline_on_slow_drip_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n");
+                for _ in 0..20 {
+                    if s.write_all(b"x").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+            }
+        });
+        let started = Instant::now();
+        let res = http_local_request_until(port, "GET", "/api/info", None, Instant::now() + Duration::from_millis(450));
+        assert!(res.is_none());
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let _ = server.join();
     }
 }

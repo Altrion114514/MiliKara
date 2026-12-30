@@ -241,7 +241,7 @@ def test_desktop_capability_and_busy(sample,monkeypatch):
     assert not runtime_api.register(app,None)
     app.state.desktop=True
     app.state.request_exit=lambda code:None
-    monkeypatch.setattr(runtime_api,"Manager",lambda root:mgr)
+    monkeypatch.setattr(runtime_api,"Manager",lambda root,**kw:mgr)
     monkeypatch.setattr(sys,"executable",str(mgr.root/ENTRY))
     for key,value in dict(RUNTIME_ROOT=str(mgr.root),BOOT="boot",SESSION="session",DESKTOP_TOKEN="desktop",
                           PACKAGE="cpu",CAPABILITY="test",INSTALL_MODE="installed").items():
@@ -491,7 +491,7 @@ def test_identity_requires_host_token_and_two_homes_isolated(sample, monkeypatch
     app = FastAPI()
     app.state.desktop = True
     app.state.request_exit = lambda code: None
-    monkeypatch.setattr(runtime_api, "Manager", lambda root: mgr)
+    monkeypatch.setattr(runtime_api, "Manager", lambda root, **kw: mgr)
     monkeypatch.setattr(sys, "executable", str(mgr.root / ENTRY))
     for key, value in dict(RUNTIME_ROOT=str(mgr.root), BOOT="boot", SESSION="session", DESKTOP_TOKEN="secret-tok",
                            PACKAGE="cpu", CAPABILITY="cap-tok", INSTALL_MODE="installed").items():
@@ -512,9 +512,9 @@ def test_identity_requires_host_token_and_two_homes_isolated(sample, monkeypatch
 
 def test_rocm_package_validator_requires_per_arch_and_family():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "windows"))
-    from runtime_build import ARCH, ROCM_FAMILIES, verify_rocm_packages
+    from runtime_build import ARCH, ROCM_CORE_PACKAGES, ROCM_FAMILIES, verify_rocm_packages
 
-    good = {}
+    good = {name: "2.15.0+rocm10.2.0" for name in ROCM_CORE_PACKAGES}
     for arch in ARCH:
         good[f"amd-torch-device-{arch}"] = "2.15.0+rocm10.2.0"
         good[f"rocm-sdk-device-{arch}"] = "10.2.0"
@@ -524,13 +524,166 @@ def test_rocm_package_validator_requires_per_arch_and_family():
 
     missing_sdk = dict(good)
     del missing_sdk["rocm-sdk-device-gfx1151"]
-    with pytest.raises(Rejected, match="rocm-sdk:gfx1151"):
+    with pytest.raises(Rejected, match="rocm-sdk-device-gfx1151"):
         verify_rocm_packages(missing_sdk)
+
+    # Substring spoof must not satisfy exact package check
+    spoof_sdk = dict(missing_sdk)
+    spoof_sdk["fake-rocm-sdk-device-gfx1151-wrapper"] = "1.0"
+    with pytest.raises(Rejected, match="rocm-sdk-device-gfx1151"):
+        verify_rocm_packages(spoof_sdk)
 
     missing_family = dict(good)
     del missing_family["amd_torch_device_gfx115x"]
-    with pytest.raises(Rejected, match="family:gfx115x"):
+    with pytest.raises(Rejected, match="amd-torch-device-gfx115x"):
         verify_rocm_packages(missing_family)
+
+    missing_core = dict(good)
+    del missing_core["rocm-sdk-core"]
+    with pytest.raises(Rejected, match="rocm-sdk-core"):
+        verify_rocm_packages(missing_core)
+
+
+@pytest.mark.parametrize("bad_json", ["null", "[]", '"broken"', "123", "true"])
+def test_corrupt_selection_non_dict_rescues_cpu_and_force_cpu_independent(sample, bad_json):
+    mgr, _, _ = sample
+    mgr.file.write_text(bad_json, encoding="utf-8")
+    st = mgr.state()
+    assert st["current"] == "cpu" and "损坏" in st["error"]
+    res_force = mgr.start(force=True)
+    assert res_force["runtime_id"] == "cpu" and res_force["vendor"] == "cpu"
+    mgr.file.write_text(bad_json, encoding="utf-8")
+    res_start = mgr.start()
+    assert res_start["runtime_id"] == "cpu"
+    assert json.loads(mgr.file.read_text(encoding="utf-8"))["current"] == "cpu"
+
+
+def test_corrupt_manifest_and_index_disable_gpu_without_blocking_cpu_rescue(sample):
+    mgr, manifest, _ = sample
+    # Corrupt single GPU manifest
+    (mgr.root / manifest.name).write_bytes(b"{corrupt")
+    degraded = Manager(mgr.root, mgr.home, strict_manifests=False)
+    assert "cuda-demo" in degraded.manifest_errors
+    assert "cuda-demo" not in degraded.packs
+    assert degraded.start(force=True)["runtime_id"] == "cpu"
+    with pytest.raises(Rejected):
+        degraded.activate("cuda-demo", 0, "sess")
+    # Corrupt runtimes.json itself
+    (mgr.root / "runtimes.json").write_bytes(b"null")
+    degraded2 = Manager(mgr.root, mgr.home, strict_manifests=False)
+    assert degraded2.build == "degraded"
+    assert "runtimes.json" in degraded2.manifest_errors
+    assert degraded2.start()["runtime_id"] == "cpu"
+    assert degraded2.start(force=True)["runtime_id"] == "cpu"
+
+
+def test_failed_cancelled_and_quarantined_reprobe_invalidates_old_probe(sample, monkeypatch):
+    import kara_align.runtime_a as ra
+
+    real_test = ra.Manager.test
+    mgr, rid = installed(sample, monkeypatch)
+    monkeypatch.setattr(mgr, "test", real_test.__get__(mgr, ra.Manager))
+    # Initial valid probe allows activate
+    assert mgr.checked(rid, 0) is not None
+
+    # Failed re-probe persistently deletes .probe and blocks activate
+    def fail_preflight(*args, **kwargs):
+        raise Rejected("mock probe failure")
+
+    monkeypatch.setattr(ra, "preflight", fail_preflight)
+    with pytest.raises(Rejected, match="mock probe failure"):
+        mgr.test(rid, 0, nothing)
+    assert not (mgr.folder / (rid + ".probe")).exists()
+    assert mgr.checked(rid, 0) is None
+    with pytest.raises(Rejected, match="预检"):
+        mgr.activate(rid, 0, "sess")
+
+    # Restore valid probe, then cancel during re-probe
+    m = mgr.packs[rid]
+    save(mgr.folder / (rid + ".probe"), dict(card=0, sha256=m["sha256"], probe={"matrix": 3680}, status="ok"))
+    def cancel_preflight(*args, **kwargs):
+        raise InterruptedError()
+
+    monkeypatch.setattr(ra, "preflight", cancel_preflight)
+    with pytest.raises(InterruptedError):
+        mgr.test(rid, 0, nothing)
+    assert not (mgr.folder / (rid + ".probe")).exists()
+    with pytest.raises(Rejected, match="预检"):
+        mgr.activate(rid, 0, "sess")
+
+    # Quarantine via fail(): even if a stale pre-quarantine .probe is restored, it is rejected
+    mgr.fail(rid, "simulated startup crash")
+    save(mgr.folder / (rid + ".probe"), dict(card=0, sha256=m["sha256"], probe={"matrix": 3680}, status="ok"))
+    assert mgr.checked(rid, 0) is None
+    assert mgr.last_probe(rid) == (None, None)
+    with pytest.raises(Rejected, match="预检"):
+        mgr.activate(rid, 0, "sess")
+
+    # A fresh passing re-probe after quarantine clears the epoch and allows activate
+    def ok_preflight(*args, **kwargs):
+        return dict(
+            python=m["python"], torch=m["torch"], torchvision=m.get("torchvision", "demo"),
+            transformers=m.get("transformers", "demo"), separator=m.get("separator", "demo"),
+            device="Fake GPU", matrix=3680,
+        )
+
+    m.setdefault("torchvision", "demo")
+    m.setdefault("transformers", "demo")
+    m.setdefault("separator", "demo")
+    monkeypatch.setattr(ra, "preflight", ok_preflight)
+    mgr.test(rid, 0, nothing)
+    assert mgr.checked(rid, 0) is not None
+    mgr.activate(rid, 0, "sess-ok")
+    assert mgr.state()["pending"] == rid
+
+
+def test_runtime_index_verify_installed_base_checks_dual_pins_and_wheel(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "windows"))
+    from runtime_index import verify_installed_base
+
+    deliv = tmp_path / "deliv"
+    inst = tmp_path / "inst"
+    deliv.mkdir()
+    (inst / "python/Lib/site-packages").mkdir(parents=True)
+
+    wheel = deliv / "milikara-1.3.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("kara_align/__init__.py", b"__version__ = '1.3.0'\n")
+    wheel_sha = digest(wheel)
+    target = inst / "python/Lib/site-packages/kara_align/__init__.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"__version__ = '1.3.0'\n")
+
+    archive = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(ENTRY, b"stub")
+    data = archive.read_bytes()
+    files = {ENTRY: [4, sha(b"stub")]}
+    m_cuda = dict(
+        schema=SCHEMA, build_id="p3", runtime_id="cuda-p3", vendor="cuda", platform="win-amd64",
+        abi="cp312", app=__version__, python="3.12.9", torch="demo", driver="570", architectures=["sm89"],
+        wheel_sha256=wheel_sha, lock_sha256="b" * 64,
+        parts=[dict(name="cuda-p3.zip.001", bytes=len(data), index=1, sha256=sha(data))],
+        files=files, entry=ENTRY, sources=[], files_sha256=sha(encode(files)),
+        bytes=len(data), sha256=sha(data), unpacked=4,
+    )
+    save(deliv / "cuda-p3.json", m_cuda)
+    shutil.copy(deliv / "cuda-p3.json", inst / "cuda-p3.json")
+    save(inst / "install-mode.json", {"install_mode": "installed", "variant": "cpu"})
+    save(inst / "version.json", {"version": __version__, "platform": "windows", "variant": "cpu"})
+    save(inst / "runtimes.json", {"build_id": "p3", "wheel_sha256": wheel_sha,
+                                  "pins": {"cuda-p3": digest(deliv / "cuda-p3.json")}})
+
+    # Preflight accepts single cuda pin
+    info = verify_installed_base(inst, deliv, preflight=True)
+    assert info["vendors"] == ["cuda"]
+    # Formal rejects single pin
+    with pytest.raises(Rejected, match="both cuda and rocm"):
+        verify_installed_base(inst, deliv, preflight=False)
+    # Tampered wheel file is rejected
+    target.write_bytes(b"__version__ = '0.0.0'\n")
+    with pytest.raises(Rejected, match="wheel file mismatch"):
+        verify_installed_base(inst, deliv, preflight=True)
 
 
 def test_preflight_timeout_terminates_child(tmp_path):

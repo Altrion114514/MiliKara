@@ -7,10 +7,12 @@ import { fmtBytes } from '@/lib/format';
 type Pack = {
   id: string; vendor: string; size: number; space: number; offline_space: number; sources: string[];
   installed: boolean; torch: string; driver: string; detected: string; probe_card?: number | null;
+  probe_valid?: boolean;
 };
 type Status = {
   current: string; devices: string[]; packs: Pack[]; card: number; error?: string; free: number;
   overlay: boolean; failed?: string; pending?: string; obsolete?: string[];
+  manifest_errors?: Record<string, string>;
   operation: { id?: string; runtime: string; running: boolean; phase?: string; received: number;
     total: number; error?: string; cancellable: boolean };
 };
@@ -100,6 +102,7 @@ export function RuntimePanel() {
     {s?.packs.map(p => {
       const preferred = s.devices.some(d => (p.vendor === 'cuda' ? /nvidia/i : /radeon|amd/i).test(d));
       const probeMismatch = p.installed && p.probe_card != null && p.probe_card !== selectedCard;
+      const probeReady = p.installed && Boolean(p.detected) && (p.probe_valid ?? true) && p.probe_card === selectedCard;
       return <Card key={p.id}>
         <CardHeader title={p.vendor === 'cuda' ? 'NVIDIA · CUDA' : 'AMD · ROCm'} icon={<HardDrive className="size-4" />}
           description={p.id + ' · Torch ' + p.torch + (p.installed ? ' · 已安装' : '')} />
@@ -107,12 +110,14 @@ export function RuntimePanel() {
           <p>{preferred && '系统检测到匹配厂商，建议预检。'}{p.driver}</p>
           {p.detected && <p>算子预检通过（卡 {p.probe_card ?? 0}）· {p.detected}。实际推理设备请查看任务结果。</p>}
           {probeMismatch && <p className="text-xs text-muted">当前选择的显卡序号为 {selectedCard}，与上次预检（卡 {p.probe_card}）不同，启用前请重新预检。</p>}
+          {p.installed && !probeReady && !probeMismatch &&
+            <p className="text-xs text-muted">当前显卡（卡 {selectedCard}）尚未通过预检或上次预检已失效，请先重新预检后再启用。</p>}
           {!p.installed && <p className="text-muted">下载量 {fmtBytes(p.size)} · 离线导入需 {fmtBytes(p.offline_space)}
             {p.sources.length > 0 && ' · 在线安装需 ' + fmtBytes(p.space)}</p>}
           <div className="flex flex-wrap gap-2">
             {!p.installed && <>
               {p.sources.length > 1 && <select aria-label="下载源" value={mirror} onChange={e => setMirror(Number(e.target.value))}>
-                {p.sources.map((url, i) => <option key={url} value={i}>{new URL(url).hostname}</option>)}</select>}
+                {p.sources.map((url, i) => <option key={url} value={i}>{new URL(url).host}</option>)}</select>}
               {p.sources.length > 0 && <Button size="sm" disabled={busy} onClick={() => void act('download', p.id)}>下载 / 续传</Button>}
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => void act('import', p.id)}>离线导入文件夹</Button>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act('clear', p.id)}>清除下载片段</Button>
@@ -120,7 +125,7 @@ export function RuntimePanel() {
             {p.installed && <>
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => void act('test', p.id)}>预检显卡</Button>
               {(s.current !== p.id || selectedCard !== s.card) &&
-                <Button size="sm" disabled={busy} onClick={() => void act('activate', p.id)}>启用并重启</Button>}
+                <Button size="sm" disabled={busy || !probeReady} onClick={() => void act('activate', p.id)}>启用并重启</Button>}
               {s.current !== p.id && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act('remove', p.id)}>卸载加速包</Button>}
             </>}
           </div>

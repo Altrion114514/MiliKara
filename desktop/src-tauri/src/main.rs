@@ -261,9 +261,21 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
         }
         let selection = broker.as_mut().map(|b| b.select()).transpose()?;
         if let Some(s) = &selection {
+            eprintln!(
+                "[MiliKara-Supervisor] event=select runtime_id={} vendor={} card={} attempted={}",
+                s.runtime_id, s.vendor, s.card, attempted
+            );
             if let Err(err) = s.validate_path(&rt, &home) {
+                eprintln!(
+                    "[MiliKara-Supervisor] event=validate_path_failed runtime_id={} attempted={}",
+                    s.runtime_id, attempted
+                );
                 if s.recoverable(attempted) {
                     attempted = true;
+                    eprintln!(
+                        "[MiliKara-Supervisor] event=recover_once reason=validate_path runtime_id={}",
+                        s.runtime_id
+                    );
                     broker.as_mut().unwrap().send("fail")?;
                     continue;
                 }
@@ -289,10 +301,15 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
                     *state.job_handle.lock().unwrap() = 0;
                     close_job(h);
                 }
-                if selection.as_ref().is_some_and(|s| s.recoverable(attempted)) {
-                    attempted = true;
-                    broker.as_mut().unwrap().send("fail")?;
-                    continue;
+                let rid_label = selection.as_ref().map(|s| s.runtime_id.as_str()).unwrap_or("unmanaged");
+                eprintln!("[MiliKara-Supervisor] event=spawn_failed runtime_id={rid_label} attempted={attempted}");
+                if let Some(s) = selection.as_ref() {
+                    if let runtime::LaunchOutcome::RecoverOnce = runtime::decide_launch_outcome(false, s, attempted, &err) {
+                        attempted = true;
+                        eprintln!("[MiliKara-Supervisor] event=recover_once reason=spawn_failed runtime_id={rid_label}");
+                        broker.as_mut().unwrap().send("fail")?;
+                        continue;
+                    }
                 }
                 return Err(err);
             }
@@ -300,13 +317,14 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
         let pid = child.id();
         #[cfg(windows)]
         if !assign_child_to_job(current_job, &child) && selection.is_some() {
-            let _ = child.kill();
-            let _ = child.wait();
-            *state.job_handle.lock().unwrap() = 0;
-            close_job(current_job);
+            let _ = drain_backend(state, &mut child);
             return Err("无法监管进程树，已停止启动。请检查系统权限。".into());
         }
         *state.child_pid.lock().unwrap() = Some(pid);
+        eprintln!(
+            "[MiliKara-Supervisor] event=spawned runtime_id={} pid={pid} port={port} attempted={attempted}",
+            selection.as_ref().map(|s| s.runtime_id.as_str()).unwrap_or("unmanaged")
+        );
         let ready = wait_until_ready(
             &mut child,
             port,
@@ -315,21 +333,43 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
             Some(&state.token),
         );
         if !ready || state.shutting_down.load(Ordering::SeqCst) {
+            let early_code = child.try_wait().ok().flatten().and_then(|st| st.code());
             *state.child_pid.lock().unwrap() = None;
             drain_backend(state, &mut child)?;
             if state.shutting_down.load(Ordering::SeqCst) { break; }
-            if selection.as_ref().is_some_and(|s| s.recoverable(attempted)) {
-                attempted = true;
-                broker.as_mut().unwrap().send("fail")?;
-                continue;
+            let logs = collect_logs(&log_tail);
+            if let Some(s) = selection.as_ref() {
+                match runtime::decide_launch_outcome(false, s, attempted, &logs) {
+                    runtime::LaunchOutcome::RecoverOnce => {
+                        attempted = true;
+                        eprintln!(
+                            "[MiliKara-Supervisor] event=recover_once reason=not_ready runtime_id={} pid={pid} exit_code={early_code:?} drain_ok=true",
+                            s.runtime_id
+                        );
+                        broker.as_mut().unwrap().send("fail")?;
+                        continue;
+                    }
+                    runtime::LaunchOutcome::Fail(msg) => {
+                        eprintln!(
+                            "[MiliKara-Supervisor] event=fail_terminal runtime_id={} pid={pid} exit_code={early_code:?} attempted={attempted} drain_ok=true",
+                            s.runtime_id
+                        );
+                        return Err(msg);
+                    }
+                    runtime::LaunchOutcome::Committed => {}
+                }
             }
-            return Err(format!("启动超时、进程提前退出或身份不符。请检查安装。\n{}", collect_logs(&log_tail)));
+            return Err(format!("启动超时、进程提前退出或身份不符。请检查安装。\n{logs}"));
         }
         if let Some(b) = broker.as_mut() {
             if let Err(e) = b.commit() {
                 drain_backend(state, &mut child)?;
                 return Err(e);
             }
+            eprintln!(
+                "[MiliKara-Supervisor] event=committed runtime_id={} pid={pid}",
+                selection.as_ref().map(|s| s.runtime_id.as_str()).unwrap_or("unmanaged")
+            );
         }
         *state.capability.lock().unwrap() = selection.as_ref().map(|s| s.token.clone());
         state.port.store(port, Ordering::SeqCst);
@@ -382,7 +422,20 @@ fn drain_backend(state: &BackendState, child: &mut Child) -> Result<(), String> 
         }
     }
     kill_process_tree(child.id());
-    child.wait().map(|_| ()).map_err(|e| e.to_string())
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("无法确认旧进程树已退出，请关闭 MiliKara 后再试。".into());
+        }
+        thread::sleep(rem.min(Duration::from_millis(50)));
+    }
 }
 
 #[cfg(windows)]
@@ -844,13 +897,18 @@ fn wait_until_ready(
         }
         let path = if selection.is_some() { "/api/desktop/identity" } else { "/api/info" };
         let hdr_tok = if selection.is_some() { token } else { None };
-        if let Some((status, body)) = http_local_request(port, "GET", path, hdr_tok, Duration::from_secs(5)) {
+        let req_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        if let Some((status, body)) = http_local_request_until(port, "GET", path, hdr_tok, req_deadline) {
             if status == 200 && selection.map_or(true, |s| s.matches(child.id(), &body))
                 && matches!(child.try_wait(), Ok(None)) {
                 return true;
             }
         }
-        thread::sleep(Duration::from_millis(200));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        thread::sleep(rem.min(Duration::from_millis(200)));
     }
     false
 }
@@ -862,10 +920,27 @@ fn http_local_request(
     token: Option<&str>,
     timeout: Duration,
 ) -> Option<(u16, String)> {
+    http_local_request_until(port, method, path, token, Instant::now() + timeout)
+}
+
+fn http_local_request_until(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    deadline: Instant,
+) -> Option<(u16, String)> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = TcpStream::connect_timeout(&addr, rem).ok()?;
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    let _ = stream.set_write_timeout(Some(rem));
     let tok_hdr = token
         .map(|t| format!("X-MiliKara-Desktop-Token: {t}\r\nX-MiliKara-Desktop: 1\r\n"))
         .unwrap_or_default();
@@ -873,8 +948,34 @@ fn http_local_request(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n{tok_hdr}\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
+
+    const MAX_RESP_BYTES: usize = 65_536;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(250))));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > MAX_RESP_BYTES {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let raw = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = raw.split_once("\r\n\r\n")?;
     let status_line = head.lines().next()?;
     let code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;

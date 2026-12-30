@@ -24,24 +24,23 @@ from notes import installed_notes, encode as notes_bytes
 ARCH = ["gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151",
         "gfx1152", "gfx1153", "gfx1200", "gfx1201"]
 ROCM_FAMILIES = ["gfx110x", "gfx115x", "gfx12-0"]
+ROCM_CORE_PACKAGES = ["torch", "torchvision", "rocm", "rocm-bootstrap", "rocm-sdk-core", "rocm-sdk-libraries"]
+ROCM_REQUIRED_PACKAGES = frozenset(
+    ROCM_CORE_PACKAGES
+    + [f"amd-torch-device-{arch}" for arch in ARCH]
+    + [f"rocm-sdk-device-{arch}" for arch in ARCH]
+    + [f"amd-torch-device-{fam}" for fam in ROCM_FAMILIES]
+)
 PYPI = "https://pypi.org/simple/"
 TORCH = {"rocm": "https://stable.repo.amd.com/rocm/whl-next/",
          "cuda": "https://download.pytorch.org/whl/cu128", "cpu": "https://download.pytorch.org/whl/cpu"}
 
 
 def verify_rocm_packages(packages: dict[str, str]) -> None:
-    """Require per-arch torch + rocm-sdk packages and shared family packages."""
+    """Require exact PEP-503 normalized package set for core, per-arch torch/SDK, and families."""
     norm = {re.sub(r"[-_.]+", "-", name.lower()) for name in packages}
-    missing = []
-    for arch in ARCH:
-        if not any("torch" in p and arch in p for p in norm):
-            missing.append(f"torch:{arch}")
-        if not any("rocm-sdk" in p and arch in p for p in norm):
-            missing.append(f"rocm-sdk:{arch}")
-    for fam in ROCM_FAMILIES:
-        if not any(fam in p for p in norm):
-            missing.append(f"family:{fam}")
-    require(not missing, "缺少 AMD 架构或家族包：" + ", ".join(missing))
+    missing = sorted(ROCM_REQUIRED_PACKAGES - norm)
+    require(not missing, "缺少 AMD 架构、SDK 或家族包：" + ", ".join(missing))
 
 
 def install_wheel(root, wheel):
@@ -108,6 +107,7 @@ def package(a):
     (out / (rid + ".files.json")).write_bytes(encode(files))
     if vendor == "cpu":
         pins = {}
+        vendors = set()
         for path in a.manifest:
             m = json.loads(path.read_bytes())
             validate(m, a.build, wheel, __version__)
@@ -117,9 +117,14 @@ def package(a):
                 src = path.parent / part["name"]
                 require(src.stat().st_size == part["bytes"] and digest(src) == part["sha256"], "加速包分卷损坏")
             require(digest(path.with_name(key+".lock.json")) == m["lock_sha256"], "依赖锁不匹配")
-            pins[key] = digest(path)
+            pin = digest(path)
+            pins[key] = pin
+            vendors.add(m["vendor"])
             shutil.copyfile(path, root / path.name)
+            require(digest(root / path.name) == pin, "写入基础包清单摘要不一致")
         require(pins, "至少提供一个已验证的加速包清单")
+        if not a.preflight:
+            require(vendors == {"cuda", "rocm"}, "正式封装 CPU 基座必须同时固定 cuda 与 rocm 双清单（单端预检请显式传 --preflight）")
         (root / "runtimes.json").write_bytes(encode(dict(build_id=a.build, wheel_sha256=wheel, pins=pins)))
         (root / "version.json").write_bytes(encode(dict(version=__version__, platform="windows", variant="cpu")))
         (root / "使用说明.txt").write_bytes(notes_bytes("windows", installed_notes(a.build)))
@@ -161,4 +166,5 @@ if __name__ == "__main__":
     p.add_argument("--host", type=Path)
     p.add_argument("--card", type=int, default=0)
     p.add_argument("--prepared", action="store_true", help="verify an already installed wheel")
+    p.add_argument("--preflight", action="store_true", help="allow single-vendor manifest for preflight builds")
     package(p.parse_args())

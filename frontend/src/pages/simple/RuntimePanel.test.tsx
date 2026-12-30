@@ -159,4 +159,71 @@ describe('RuntimePanel', () => {
     render(<SimpleSettings />);
     expect(screen.queryByRole('tab', { name: '运行环境' })).toBeNull();
   });
+
+  it('disables activate when probe is missing, invalidated, or card mismatches', async () => {
+    mockRuntimeRequest.mockResolvedValue({
+      current: 'cpu',
+      devices: ['NVIDIA GeForce RTX 4090'],
+      card: 0,
+      free: 1024 ** 3 * 50,
+      overlay: false,
+      obsolete: [],
+      packs: [
+        {
+          id: 'cuda-a2-p3',
+          vendor: 'cuda',
+          size: 3_000_000_000,
+          space: 11_000_000_000,
+          offline_space: 8_000_000_000,
+          sources: [],
+          installed: true,
+          torch: '2.11.0+cu128',
+          driver: 'NVIDIA 570+',
+          detected: '',
+          probe_card: null,
+          probe_valid: false,
+        },
+      ],
+      operation: { running: false, received: 0, total: 0, cancellable: false, runtime: '' },
+    });
+    render(<RuntimePanel />);
+    const btn = await screen.findByRole('button', { name: '启用并重启' });
+    expect(btn).toBeDisabled();
+    expect(screen.getByText(/尚未通过预检或上次预检已失效/)).toBeInTheDocument();
+  });
+
+  it('shows download button and triggers download when sources are configured', async () => {
+    mockRuntimeRequest.mockResolvedValue({
+      current: 'cpu',
+      devices: ['NVIDIA GeForce RTX 4090'],
+      card: 0,
+      free: 1024 ** 3 * 50,
+      overlay: false,
+      obsolete: [],
+      packs: [
+        {
+          id: 'cuda-a2-p3',
+          vendor: 'cuda',
+          size: 3_000_000_000,
+          space: 11_000_000_000,
+          offline_space: 8_000_000_000,
+          sources: ['https://127.0.0.1:18443/a2-p3/'],
+          installed: false,
+          torch: '2.11.0+cu128',
+          driver: 'NVIDIA 570+',
+          detected: '',
+        },
+      ],
+      operation: { running: false, received: 0, total: 0, cancellable: false, runtime: '' },
+    });
+    const user = userEvent.setup();
+    render(<RuntimePanel />);
+    const dl = await screen.findByRole('button', { name: '下载 / 续传' });
+    await user.click(dl);
+    await waitFor(() =>
+      expect(mockRuntimeRequest).toHaveBeenCalledWith(
+        expect.objectContaining({ op: 'download', runtime: 'cuda-a2-p3', mirror: 0 }),
+      ),
+    );
+  });
 });

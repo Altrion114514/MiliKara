@@ -190,26 +190,51 @@ def preflight(exe, vendor, card, check, *, timeout: float = 120.0,
 
 
 class Manager:
-    def __init__(self, root, home=None):
+    def __init__(self, root, home=None, *, strict_manifests: bool = True):
         self.root = root.resolve()
         self.home = (home or store.home_dir()).resolve()
         require(not store._paths_overlap(self.home, self.root), "用户目录与应用目录交叠，请更改 KARA_ALIGN_HOME")
-        config = read(self.root / "runtimes.json")
-        self.build = config["build_id"]
         self.instance = sha(os.path.normcase(str(self.root)).encode())[:16]
-        self.packs = {}
+        self.packs: dict[str, dict] = {}
         self.pins: dict[str, str] = {}
-        for rid, pin in config["pins"].items():
-            require(ID.fullmatch(rid), "无效包名")
-            path = self.root / (rid + ".json")
-            plain(path)
-            raw = path.read_bytes()
-            require(sha(raw) == pin, "内置清单损坏，请修复安装")
-            m = json.loads(raw)
-            validate(m, self.build, config["wheel_sha256"], __version__)
-            require(rid == m["runtime_id"], "包身份错误")
-            self.packs[rid] = m
-            self.pins[rid] = pin
+        self.manifest_errors: dict[str, str] = {}
+        self.build = "degraded"
+        try:
+            config = read(self.root / "runtimes.json")
+            require(
+                isinstance(config, dict)
+                and isinstance(config.get("build_id"), str) and bool(config["build_id"])
+                and isinstance(config.get("wheel_sha256"), str)
+                and isinstance(config.get("pins"), dict),
+                "内置运行时索引无效，请修复安装",
+            )
+            self.build = config["build_id"]
+            wheel_sha = config["wheel_sha256"]
+            raw_pins = config["pins"]
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if strict_manifests:
+                raise
+            raw_pins = {}
+            wheel_sha = ""
+            self.manifest_errors["runtimes.json"] = "内置运行时索引损坏，已禁用加速包并恢复内置 CPU，请修复安装"
+
+        for rid, pin in raw_pins.items():
+            try:
+                require(isinstance(rid, str) and bool(ID.fullmatch(rid)) and isinstance(pin, str), "无效包名")
+                path = self.root / (rid + ".json")
+                plain(path)
+                raw = path.read_bytes()
+                require(sha(raw) == pin, "内置清单损坏，请修复安装")
+                m = json.loads(raw.decode("utf-8-sig"))
+                require(isinstance(m, dict), "内置清单格式无效")
+                validate(m, self.build, wheel_sha, __version__)
+                require(rid == m["runtime_id"], "包身份错误")
+                self.packs[rid] = m
+                self.pins[rid] = pin
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if strict_manifests:
+                    raise
+                self.manifest_errors[str(rid)] = f"内置清单损坏（{exc}），已禁用该加速包"
         try:
             win_io(self.home).mkdir(parents=True, exist_ok=True)
             base = self.home / "gpu-runtime"
@@ -223,22 +248,75 @@ class Manager:
         self.file = self.folder / "selection.json"
         self.overlay = (self.home / "app-overlay").exists()
 
+    def _manifest_error_summary(self) -> str:
+        if not self.manifest_errors:
+            return ""
+        return "已禁用损坏清单：" + "、".join(sorted(self.manifest_errors))
+
+    def _clean_cpu_state(self, *, failed: str | None = None, failed_epoch: str | None = None,
+                         error: str | None = None) -> dict:
+        data = dict(build=self.build, current="cpu", previous="cpu", pending=None,
+                    failed=failed if failed != "cpu" else None, card=0)
+        if failed_epoch and data["failed"]:
+            data["failed_epoch"] = failed_epoch
+        if error:
+            data["error"] = error
+        return data
+
     def state(self):
-        default = dict(build=self.build, current="cpu", previous="cpu", pending=None, failed=None, card=0)
+        default = self._clean_cpu_state()
+        if self.build == "degraded":
+            return dict(default, error=self.manifest_errors.get(
+                "runtimes.json", "内置运行时索引损坏，已恢复内置 CPU"), _corrupt=True)
         if not win_io(self.file).exists():
             return default
         try:
             s = read(self.file)
+            if not isinstance(s, dict):
+                return dict(default, error="选择文件损坏，已恢复内置 CPU", _corrupt=True)
             if s.get("build") != self.build:
                 old = s.get("build")
                 return dict(default, error=f"基础安装已变更为 {self.build}（原选择属于 {old}），已切回内置 CPU；请使用匹配的新加速包。")
-            if (s["current"] in {"cpu", *self.packs}
-                    and s["pending"] in {None, "cpu", *self.packs} and type(s["card"]) is int
-                    and 0 <= s["card"] <= 63):
-                return s
-        except (ValueError, TypeError, KeyError, OSError):
+            for key in ("current", "pending"):
+                val = s.get(key)
+                if isinstance(val, str) and val in self.manifest_errors:
+                    return dict(default, error=f"内置清单损坏，已禁用 {val} 并恢复内置 CPU，请修复安装", _corrupt=True)
+            current = s.get("current")
+            pending = s.get("pending")
+            card = s.get("card")
+            next_card = s.get("next_card", 0)
+            valid_pending = pending in {None, "cpu", *self.packs}
+            pending_tx_ok = (pending is None) or (
+                isinstance(s.get("transaction"), str) and type(next_card) is int and 0 <= next_card <= 63
+            )
+            if current in {"cpu", *self.packs} and valid_pending and type(card) is int and 0 <= card <= 63 and pending_tx_ok:
+                normalized = dict(
+                    build=self.build,
+                    current=current,
+                    previous=s.get("previous") if isinstance(s.get("previous"), str) else "cpu",
+                    pending=pending,
+                    failed=s.get("failed") if isinstance(s.get("failed"), str) else None,
+                    card=card,
+                )
+                if isinstance(s.get("failed_epoch"), str):
+                    normalized["failed_epoch"] = s["failed_epoch"]
+                if pending is not None:
+                    normalized["transaction"] = s["transaction"]
+                    normalized["next_card"] = next_card
+                if isinstance(s.get("error"), str):
+                    normalized["error"] = s["error"]
+                return normalized
+        except (ValueError, TypeError, KeyError, OSError, Rejected):
             pass
-        return dict(default, error="选择文件损坏，已恢复内置 CPU")
+        return dict(default, error="选择文件损坏，已恢复内置 CPU", _corrupt=True)
+
+    def invalidate_probe(self, rid: str) -> None:
+        if not rid or rid == "cpu":
+            return
+        try:
+            win_io(self.folder / (rid + ".probe")).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def folder_for(self, rid):
         require(rid in self.packs, "未知运行时")
@@ -261,13 +339,21 @@ class Manager:
         return path / ENTRY
 
     def start(self, session="", force=False, readonly=False):
+        if force:
+            reason = "强制使用内置 CPU"
+            summary = self._manifest_error_summary()
+            if summary:
+                reason = f"{reason}（{summary}）"
+            if not readonly and self.build != "degraded":
+                save(self.file, self._clean_cpu_state(error=reason))
+            return dict(ok=True, runtime_id="cpu", python=str(self.root / ENTRY), runtime_root=str(self.root),
+                        install_mode="installed", instance=self.instance, version=__version__, reason=reason,
+                        inference_verified=False, overlay_skipped=self.overlay, card=0, vendor="cpu",
+                        manifest_errors=dict(self.manifest_errors))
         s = self.state()
         rid = s["current"]
         reason = s.get("error") or "已提交的选择"
-        if force:
-            reason = "强制使用内置 CPU"
-            rid = "cpu"
-        elif s["pending"] and not readonly:
+        if s["pending"] and not readonly:
             if session and s.get("transaction") == sha(session.encode()):
                 rid, reason = s["pending"], "等待新进程确认"
             else:
@@ -276,19 +362,28 @@ class Manager:
             exe = self.root / ENTRY if rid == "cpu" else self.verify(rid)
         except (OSError, Rejected):
             rid, reason, exe = "cpu", "完整性检查失败，已恢复 CPU", self.root / ENTRY
-        if rid == "cpu" and not readonly and (force or (s["pending"] or s["current"] != "cpu")
-                                              and reason != "等待新进程确认"):
-            self.fail(s["pending"] or s["current"], reason)
+        if rid == "cpu" and not readonly and self.build != "degraded":
+            if (s["pending"] or s["current"] != "cpu") and reason != "等待新进程确认":
+                self.fail(s["pending"] or s["current"], reason)
+            elif s.get("_corrupt"):
+                save(self.file, self._clean_cpu_state(error=reason))
+        if self.manifest_errors and reason == "已提交的选择":
+            reason = self._manifest_error_summary()
         card = s.get("next_card", 0) if reason == "等待新进程确认" else s["card"]
         require(type(card) is int and 0 <= card < 64, "无效设备")
         return dict(ok=True, runtime_id=rid, python=str(exe), runtime_root=str(self.root),
                     install_mode="installed", instance=self.instance, version=__version__, reason=reason,
                     inference_verified=False, overlay_skipped=self.overlay, card=card,
-                    vendor="cpu" if rid == "cpu" else self.packs[rid]["vendor"])
+                    vendor="cpu" if rid == "cpu" else self.packs[rid]["vendor"],
+                    manifest_errors=dict(self.manifest_errors))
 
     def fail(self, rid, reason):
-        save(self.file, dict(build=self.build, current="cpu", previous="cpu", pending=None, card=0,
-                             failed=rid if rid != "cpu" else None, error=reason))
+        failed_epoch = None
+        if rid and rid != "cpu":
+            failed_epoch = secrets.token_hex(8)
+            self.invalidate_probe(rid)
+        if self.build != "degraded":
+            save(self.file, self._clean_cpu_state(failed=rid, failed_epoch=failed_epoch, error=reason))
 
     def activate(self, rid, card, session):
         require(session and type(card) is int and 0 <= card < 64, "无效会话或设备")
@@ -296,7 +391,8 @@ class Manager:
             require(rid in self.packs and self.checked(rid, card), "请先对目标显卡执行预检")
         s = self.state()
         require(not s["pending"], "切换中，请等待")
-        save(self.file, dict(s, pending=rid, transaction=sha(session.encode()), next_card=card))
+        clean = {k: v for k, v in s.items() if k != "_corrupt"}
+        save(self.file, dict(clean, pending=rid, transaction=sha(session.encode()), next_card=card))
 
     def commit(self, selection, session):
         s = self.state()
@@ -306,26 +402,48 @@ class Manager:
             save(self.file, dict(build=self.build, current=s["pending"], previous=s["current"],
                                  pending=None, failed=None, card=selection["card"]))
 
+    def _valid_probe_record(self, rid: str, record) -> tuple[int, dict] | tuple[None, None]:
+        if not isinstance(record, dict) or record.get("status", "ok") != "ok":
+            return None, None
+        if record.get("sha256") != self.packs[rid]["sha256"]:
+            return None, None
+        card = record.get("card")
+        probe = record.get("probe")
+        if type(card) is not int or not (0 <= card < 64) or not isinstance(probe, dict):
+            return None, None
+        s = self.state()
+        if s.get("failed") == rid and record.get("cleared_failed") != s.get("failed_epoch"):
+            return None, None
+        return card, probe
+
     def checked(self, rid, card):
+        if rid not in self.packs:
+            return None
         try:
             record = read(self.folder / (rid + ".probe"))
-            if record["sha256"] == self.packs[rid]["sha256"] and record["card"] == card:
-                return record["probe"]
-        except (OSError, ValueError, KeyError, TypeError):
+            pcard, probe = self._valid_probe_record(rid, record)
+            if pcard == card and probe is not None:
+                return probe
+        except (OSError, ValueError, KeyError, TypeError, Rejected):
             pass
         return None
 
     def last_probe(self, rid):
+        if rid not in self.packs:
+            return None, None
         try:
             record = read(self.folder / (rid + ".probe"))
-            if record["sha256"] == self.packs[rid]["sha256"] and type(record.get("card")) is int:
-                return record["card"], record["probe"]
-        except (OSError, ValueError, KeyError, TypeError):
+            return self._valid_probe_record(rid, record)
+        except (OSError, ValueError, KeyError, TypeError, Rejected):
             pass
         return None, None
 
     def test(self, rid, card, check, *, timeout: float = 120.0):
+        require(rid in self.packs and type(card) is int and 0 <= card < 64, "未知运行时或无效设备")
         m = self.packs[rid]
+        # Persist invalidation before running the new probe so failed/cancelled re-probes
+        # can never leave a stale .probe valid for activate().
+        self.invalidate_probe(rid)
         result = preflight(self.verify(rid, check), m["vendor"], card, check,
                            timeout=timeout, home=self.home, root=self.root)
         require(all(result[k] == m[k] for k in ("python", "torch", "torchvision", "transformers", "separator")),
@@ -336,7 +454,11 @@ class Manager:
             require(any(arch == a or arch.startswith(a) for a in allowed),
                     f"当前 AMD 显卡架构 {result['arch']} 不在此加速包支持列表中")
         check()
-        save(self.folder / (rid + ".probe"), dict(card=card, sha256=m["sha256"], probe=result))
+        s = self.state()
+        record = dict(card=card, sha256=m["sha256"], probe=result, status="ok")
+        if s.get("failed") == rid and isinstance(s.get("failed_epoch"), str):
+            record["cleared_failed"] = s["failed_epoch"]
+        save(self.folder / (rid + ".probe"), record)
         return result
 
     def clear(self, rid):
@@ -484,6 +606,7 @@ class Manager:
             check()
             stage_owner = _owner_of(stage)
             rid_marker = self.folder / (rid + ".owner")
+            self.invalidate_probe(rid)
             save(rid_marker, stage_owner)
             try:
                 win_io(stage).rename(win_io(path))
@@ -537,8 +660,9 @@ def main(args):
     os.environ.update(MILIKARA_RUNTIME_ROOT=str(root), MILIKARA_INSTALL_MODE="installed",
                       KARA_ALIGN_BUNDLED_MODELS=str(root / "models"))
     marker = read(root / "install-mode.json")
-    require(marker["install_mode"] == "installed" and marker["variant"] == "cpu", "安装标记不匹配")
-    manager = Manager(root)
+    require(isinstance(marker, dict) and marker.get("install_mode") == "installed" and marker.get("variant") == "cpu",
+            "安装标记不匹配")
+    manager = Manager(root, strict_manifests=False)
     force = "--force-cpu" in args
     if "--check-runtime" in args:
         print(json.dumps(manager.start(force=force, readonly=True)))
