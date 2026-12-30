@@ -307,6 +307,21 @@ def _worker_environment() -> dict[str, str]:
     env["PYTHONPATH"] = package_root
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        from ...project import store
+
+        home = store.home_dir()
+        protected = [home / "gpu-runtime"]
+        rt_root_raw = env.get("MILIKARA_RUNTIME_ROOT", "").strip()
+        if env.get("MILIKARA_INSTALL_MODE", "").strip().lower() == "installed" and rt_root_raw:
+            protected.append(Path(rt_root_raw))
+        for key, sub in (("NUMBA_CACHE_DIR", "numba"), ("PYTHONPYCACHEPREFIX", "pycache")):
+            val = env.get(key, "").strip()
+            if not val or any(store._paths_overlap(Path(val).expanduser(), p) for p in protected):
+                env[key] = str(store.cache_dir(sub))
+    except Exception:
+        pass
     env[CPU_FALLBACK_ENV_FLAG] = "1"
     # This process is intentionally CPU-only.  Hiding devices also guarantees
     # that model loading cannot accidentally initialize the failed HIP stack.

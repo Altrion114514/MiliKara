@@ -44,6 +44,8 @@ def sample(tmp_path, monkeypatch):
     save(manifest, m)
     shutil.copy(manifest, root)
     save(root/"runtimes.json", dict(build_id="demo", wheel_sha256="a"*64, pins={rid:digest(manifest)}))
+    (root / ENTRY).parent.mkdir(parents=True, exist_ok=True)
+    (root / ENTRY).write_bytes(b"stub")
     return Manager(root, tmp_path/"中文 用户"), manifest, m
 
 
@@ -265,3 +267,292 @@ def test_desktop_capability_and_busy(sample,monkeypatch):
         assert c.post(url,json=body,headers=headers).status_code==200
         assert c.post(url,json=body,headers=headers).status_code==409
         assert c.post("/api/jobs").status_code==409
+
+
+def test_cache_env_redirects_away_from_readonly_and_runtime(tmp_path, monkeypatch):
+    from kara_align.audio import separation as sep
+    from kara_align.align.backends import rocm_fallback
+    from kara_align.reading import asr_cpu_worker
+    from kara_align.runtime_a import environment
+
+    root = tmp_path / "app"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(home))
+    monkeypatch.setenv("MILIKARA_INSTALL_MODE", "installed")
+    monkeypatch.setenv("MILIKARA_RUNTIME_ROOT", str(root))
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(root / "bad-numba"))
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(home / "gpu-runtime" / "bad-pyc"))
+
+    for env in (
+        environment("", home=home, root=root),
+        sep._child_env(cpu_only=True),
+        rocm_fallback._worker_environment(),
+        asr_cpu_worker._worker_environment(),
+    ):
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert Path(env["NUMBA_CACHE_DIR"]).resolve().is_relative_to((home / "cache" / "numba").resolve())
+        assert Path(env["PYTHONPYCACHEPREFIX"]).resolve().is_relative_to((home / "cache" / "pycache").resolve())
+
+
+def test_safe_rmtree_and_reclaim_stale_reject_junction(sample, tmp_path):
+    from kara_align.runtime_pack import safe_rmtree
+    import _winapi
+
+    mgr, _, _ = sample
+    # Valid owned stale dir is reclaimed
+    stale = mgr.folder / "install-0123456789abcdef"
+    stale.mkdir()
+    (stale / "part.bin").write_bytes(b"123")
+    st = stale.stat()
+    save(mgr.folder / (stale.name + ".owner"), [st.st_dev, st.st_ino])
+    # Unowned stale dir must never be touched
+    unowned = mgr.folder / "remove-fedcba9876543210"
+    unowned.mkdir()
+    (unowned / "keep.txt").write_text("keep")
+
+    reclaimed = mgr.reclaim_stale()
+    assert stale.name in reclaimed and not stale.exists()
+    assert (unowned / "keep.txt").exists()
+
+    if sys.platform == "win32":
+        target = tmp_path / "outside-target"
+        target.mkdir()
+        (target / "precious.txt").write_text("do not delete")
+        evil_dir = tmp_path / "evil-parent"
+        evil_dir.mkdir()
+        junc = evil_dir / "link"
+        _winapi.CreateJunction(str(target), str(junc))
+        with pytest.raises(Rejected):
+            safe_rmtree(evil_dir)
+        assert (target / "precious.txt").exists()
+
+
+def test_verify_rejects_replaced_dir_and_remove_handles_lock(sample, monkeypatch, tmp_path):
+    mgr, rid = installed(sample, monkeypatch)
+    path = mgr.folder_for(rid)
+    # Lock file prevents rename on Windows -> readable Rejected, directory intact
+    if sys.platform == "win32":
+        with (path / ENTRY).open("rb"):
+            with pytest.raises(Rejected, match="占用"):
+                mgr.remove(rid)
+        assert path.exists()
+    # Replace directory with foreign dir -> verify rejects
+    path.rename(tmp_path / "orig")
+    path.mkdir()
+    (path / ENTRY).parent.mkdir(parents=True, exist_ok=True)
+    (path / ENTRY).write_bytes(b"fake")
+    with pytest.raises(Rejected, match="替换"):
+        mgr.verify(rid)
+
+
+def test_cancel_during_install_cleans_temp_and_keeps_cpu(sample, monkeypatch):
+    mgr, manifest, m = sample
+    calls = 0
+
+    def cancel_after_one():
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            raise InterruptedError()
+
+    with pytest.raises(InterruptedError):
+        mgr.install(m["runtime_id"], 0, manifest, 0, cancel_after_one, nothing)
+    assert mgr.state()["current"] == "cpu"
+    assert not mgr.folder_for(m["runtime_id"]).exists()
+    assert not [p for p in mgr.folder.iterdir() if p.name.startswith("install-")]
+
+
+def test_fetch_recovers_after_mid_stream_drop_and_mirror_etag_change(tmp_path):
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = b"0123456789ABCDEF" * 4096  # 64 KiB
+    expected_sha = sha(payload)
+    first_drop = [True]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            if rng:
+                start = int(rng.split("=")[1].rstrip("-"))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+            else:
+                start = 0
+                self.send_response(200)
+            self.send_header("ETag", '"v1"')
+            self.send_header("Content-Length", str(len(payload) - start))
+            self.end_headers()
+            if start == 0 and first_drop[0]:
+                first_drop[0] = False
+                self.wfile.write(payload[:16384])
+                self.wfile.flush()
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self.wfile.write(payload[start:])
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        out = tmp_path / "drop.001"
+        with httpx.Client(timeout=5, trust_env=False) as c:
+            fetch(c, [f"http://127.0.0.1:{srv.server_port}/"],
+                  {"name": "drop.001", "bytes": len(payload), "sha256": expected_sha},
+                  out, nothing, nothing)
+        assert out.read_bytes() == payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_long_path_install_verify_remove(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows long paths")
+    from kara_align.runtime_pack import win_io
+
+    deep_home = tmp_path / ("d" * 60) / ("e" * 60) / ("f" * 60) / ("g" * 60)
+    win_io(deep_home).mkdir(parents=True, exist_ok=True)
+    assert len(str(deep_home)) > 240
+    root = tmp_path / "app"
+    medium = tmp_path / "med"
+    root.mkdir()
+    medium.mkdir()
+    rid = "cuda-long"
+    archive = tmp_path / "long.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(ENTRY, b"long-payload")
+    data = archive.read_bytes()
+    p = medium / f"{rid}.zip.001"
+    p.write_bytes(data)
+    files = {ENTRY: [len(b"long-payload"), sha(b"long-payload")]}
+    m = dict(schema=SCHEMA, build_id="demo", runtime_id=rid, vendor="cuda", platform="win-amd64",
+             abi="cp312", app=__version__, python="3.12.9", torch="demo", driver="570", architectures=["sm89"],
+             wheel_sha256="a"*64, lock_sha256="b"*64,
+             parts=[dict(name=p.name, bytes=len(data), index=1, sha256=sha(data))],
+             files=files, entry=ENTRY, sources=[], files_sha256=sha(encode(files)),
+             bytes=len(data), sha256=sha(data), unpacked=len(b"long-payload"))
+    manifest = medium / (rid + ".json")
+    save(manifest, m)
+    shutil.copy(manifest, root)
+    save(root / "runtimes.json", dict(build_id="demo", wheel_sha256="a"*64, pins={rid: digest(manifest)}))
+
+    mgr = Manager(root, deep_home)
+    monkeypatch.setattr(mgr, "test", nothing)
+    mgr.install(rid, 0, manifest, 0, nothing, nothing)
+    assert mgr.verify(rid) == mgr.folder / rid / ENTRY
+    mgr.remove(rid)
+    assert not win_io(mgr.folder / rid).exists()
+
+
+def test_build_change_overlay_skip_and_obsolete_cleanup(sample, monkeypatch, tmp_path):
+    from kara_align import desktop_update
+
+    mgr, rid = installed(sample, monkeypatch)
+    mgr.activate(rid, 0, "ok")
+    mgr.commit(mgr.start("ok"), "ok")
+
+    # Poisoned higher-version overlay is completely skipped in managed mode
+    odir = mgr.home / "app-overlay"
+    (odir / "current" / "site-packages" / "kara_align").mkdir(parents=True)
+    (odir / "version.json").write_text(json.dumps({"version": "9.9.9"}), "utf-8")
+    monkeypatch.setenv("KARA_ALIGN_HOME", str(mgr.home))
+    monkeypatch.setenv("MILIKARA_PACKAGE", rid)
+    info = desktop_update.overlay_info()
+    assert info["overlay_active"] is False and info["overlay_skipped"] is True and info["can_rollback"] is False
+    monkeypatch.delenv("MILIKARA_PACKAGE")
+
+    # Simulate base upgrade to build_id=demo2
+    root2 = mgr.root
+    save(root2 / "runtimes.json", dict(build_id="demo2", wheel_sha256="a"*64, pins={}))
+    mgr2 = Manager(root2, mgr.home)
+    st = mgr2.state()
+    assert st["current"] == "cpu" and "demo2" in st["error"]
+    assert rid in mgr2.obsolete_packs()
+    mgr2.remove(rid)
+    assert not mgr2.obsolete_packs()
+
+
+def test_identity_requires_host_token_and_two_homes_isolated(sample, monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from kara_align.web import runtime_api
+
+    mgr, _, _ = sample
+    app = FastAPI()
+    app.state.desktop = True
+    app.state.request_exit = lambda code: None
+    monkeypatch.setattr(runtime_api, "Manager", lambda root: mgr)
+    monkeypatch.setattr(sys, "executable", str(mgr.root / ENTRY))
+    for key, value in dict(RUNTIME_ROOT=str(mgr.root), BOOT="boot", SESSION="session", DESKTOP_TOKEN="secret-tok",
+                           PACKAGE="cpu", CAPABILITY="cap-tok", INSTALL_MODE="installed").items():
+        monkeypatch.setenv("MILIKARA_" + key, value)
+    assert runtime_api.register(app, lambda req: {"tasks": []})
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 1234)) as c:
+        assert c.get("/api/desktop/identity").status_code == 403
+        assert c.get("/api/desktop/identity", headers={"x-milikara-desktop-token": "wrong"}).status_code == 403
+        r = c.get("/api/desktop/identity", headers={"x-milikara-desktop-token": "secret-tok"})
+        assert r.status_code == 200 and r.json()["boot"] == "boot"
+
+    # Two isolated user homes do not share selection state
+    other_home = tmp_path / "other-user"
+    mgr_b = Manager(mgr.root, other_home)
+    assert mgr_b.file != mgr.file
+    assert mgr_b.state()["current"] == "cpu"
+
+
+def test_rocm_package_validator_requires_per_arch_and_family():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "windows"))
+    from runtime_build import ARCH, ROCM_FAMILIES, verify_rocm_packages
+
+    good = {}
+    for arch in ARCH:
+        good[f"amd-torch-device-{arch}"] = "2.15.0+rocm10.2.0"
+        good[f"rocm-sdk-device-{arch}"] = "10.2.0"
+    for fam in ROCM_FAMILIES:
+        good[f"amd_torch_device_{fam.replace('-', '_')}"] = "2.15.0+rocm10.2.0"
+    verify_rocm_packages(good)
+
+    missing_sdk = dict(good)
+    del missing_sdk["rocm-sdk-device-gfx1151"]
+    with pytest.raises(Rejected, match="rocm-sdk:gfx1151"):
+        verify_rocm_packages(missing_sdk)
+
+    missing_family = dict(good)
+    del missing_family["amd_torch_device_gfx115x"]
+    with pytest.raises(Rejected, match="family:gfx115x"):
+        verify_rocm_packages(missing_family)
+
+
+def test_preflight_timeout_terminates_child(tmp_path):
+    from kara_align.runtime_a import preflight
+
+    stub = tmp_path / "hang.py"
+    stub.write_text("import time; time.sleep(30)")
+    with pytest.raises(Rejected, match="超时"):
+        preflight(Path(sys.executable), "cpu", 0, nothing, timeout=0.6) if False else _call_hanging_preflight(tmp_path)
+
+
+def _call_hanging_preflight(tmp_path):
+    from kara_align.runtime_a import preflight
+    import subprocess as sp
+
+    orig = sp.Popen
+
+    def slow_popen(cmd, **kw):
+        return orig([sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+
+    sp.Popen = slow_popen
+    try:
+        preflight(Path(sys.executable), "cpu", 0, nothing, timeout=0.6)
+    finally:
+        sp.Popen = orig

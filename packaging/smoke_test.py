@@ -156,6 +156,9 @@ def check_desktop_mode(app: Path, work: Path, base_env: dict) -> None:
         **base_env,
         "PYTHONNOUSERSITE": "1",
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(work / "pycache"),
+        "NUMBA_CACHE_DIR": str(work / "numba-cache"),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "MILIKARA_DESKTOP": "1",
@@ -170,7 +173,7 @@ def check_desktop_mode(app: Path, work: Path, base_env: dict) -> None:
     print("$ python -m kara_align.cli serve --desktop (dual-layer models & graceful shutdown)", flush=True)
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     proc = subprocess.Popen(
-        [str(py), "-m", "kara_align.cli", "serve", "--port", "auto", "--desktop"],
+        [str(py), "-B", "-m", "kara_align.cli", "serve", "--port", "auto", "--desktop"],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

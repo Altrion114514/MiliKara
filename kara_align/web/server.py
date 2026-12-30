@@ -767,6 +767,9 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         for t in tq.snapshot():
             if t.status in ("preparing", "waiting", "queued", "running"):
                 active.append(f"极简模式任务「{t.name or t.media_filename}」")
+        rt_busy = getattr(app.state, "runtime_busy_tasks", None)
+        if callable(rt_busy):
+            active.extend(rt_busy())
         unique = list(dict.fromkeys(active))
         return {"busy": bool(unique), "count": len(active), "tasks": unique}
 

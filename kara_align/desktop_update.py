@@ -125,6 +125,14 @@ def overlay_info() -> dict:
             overlay_ver = str(json.loads(vj.read_text(encoding="utf-8")).get("version") or "").strip() or None
         except Exception:
             overlay_ver = None
+    if os.environ.get("MILIKARA_PACKAGE", "").strip():
+        return {
+            "bundled_version": bver,
+            "overlay_version": overlay_ver,
+            "overlay_active": False,
+            "overlay_skipped": bool(overlay_ver or (odir / "current").exists() or odir.exists()),
+            "can_rollback": False,
+        }
     active = bool(overlay_ver and vkey(overlay_ver) > vkey(bver))
     has_prev = (odir / "previous" / "site-packages" / "kara_align").is_dir()
     return {

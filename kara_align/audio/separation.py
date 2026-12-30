@@ -2678,13 +2678,44 @@ def _separate_with_job(original_path, out_dir, preset: str, *, cancel=None,
         raise
 
 
+def _apply_safe_cache_env(env: dict[str, str]) -> None:
+    """Redirect Python bytecode and Numba JIT caches away from read-only/verified runtime trees."""
+    try:
+        from ..project import store
+
+        install_mode = env.get("MILIKARA_INSTALL_MODE", "").strip().lower()
+        rt_root_raw = env.get("MILIKARA_RUNTIME_ROOT", "").strip()
+        protected: list[Path] = []
+        if install_mode == "installed" and rt_root_raw:
+            protected.append(Path(rt_root_raw))
+        home = store.home_dir()
+        protected.append(home / "gpu-runtime")
+
+        def _needs_redirect(key: str) -> bool:
+            val = env.get(key, "").strip()
+            if not val:
+                return True
+            cand = Path(val).expanduser()
+            return any(store._paths_overlap(cand, p) for p in protected)
+
+        if _needs_redirect("NUMBA_CACHE_DIR"):
+            numba_dir = store.cache_dir("numba")
+            env["NUMBA_CACHE_DIR"] = str(numba_dir)
+        if _needs_redirect("PYTHONPYCACHEPREFIX"):
+            pycache_dir = store.cache_dir("pycache")
+            env["PYTHONPYCACHEPREFIX"] = str(pycache_dir)
+    except Exception:
+        pass
+
+
 def _child_env(*, cpu_only: bool = False) -> dict:
     """The separator runs ``ffmpeg`` from PATH: the one MiliKara uses goes first.  UTF-8 output
     (its progress bars) in any locale."""
     from .io import ffmpeg_path
 
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("AUDIO_SEPARATOR_MODEL_DIR", None)
+    _apply_safe_cache_env(env)
     if cpu_only:
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""

@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 
 from .. import __version__
 from ..runtime_a import Manager
-from ..runtime_pack import Rejected, required
+from ..runtime_pack import ENTRY, Rejected, required, win_io
 
 
 class Action(BaseModel):
@@ -33,9 +33,11 @@ class Action(BaseModel):
 def adapters():
     import ctypes
     from ctypes import wintypes as w
+
     class Display(ctypes.Structure):
-        _fields_ = [("cb", w.DWORD), ("name", w.WCHAR*32), ("label", w.WCHAR*128),
-                    ("flags", w.DWORD), ("id", w.WCHAR*128), ("key", w.WCHAR*128)]
+        _fields_ = [("cb", w.DWORD), ("name", w.WCHAR * 32), ("label", w.WCHAR * 128),
+                    ("flags", w.DWORD), ("id", w.WCHAR * 128), ("key", w.WCHAR * 128)]
+
     found = []
     d = Display()
     d.cb = ctypes.sizeof(d)
@@ -55,26 +57,60 @@ def register(app, busy):
         return False
     manager = Manager(Path(env["MILIKARA_RUNTIME_ROOT"]))
     current = env["MILIKARA_PACKAGE"]
+    desktop_token = env["MILIKARA_DESKTOP_TOKEN"]
     session = env.pop("MILIKARA_SESSION")
     capability = env.pop("MILIKARA_CAPABILITY")
     boot = env.pop("MILIKARA_BOOT")
     expected = manager.root if current == "cpu" else manager.folder_for(current)
-    if Path(sys.executable).resolve() != expected / "python/python.exe":
+    expected_exe = expected / ENTRY
+    try:
+        same = os.path.samefile(win_io(Path(sys.executable)), win_io(expected_exe))
+    except OSError as exc:
+        raise RuntimeError("运行时身份不一致") from exc
+    if not same:
         raise RuntimeError("运行时身份不一致")
+    if current != "cpu":
+        manager._owned_dir(expected, manager.folder / (current + ".owner"))
     devices = adapters()
-    operation = {}
+    op_lock = threading.Lock()
+    operation: dict = {}
     cancel = threading.Event()
     guard = asyncio.Lock()
     changing = 0
     restarting = False
 
-    def auth(request):
+    def _op_snapshot() -> dict:
+        with op_lock:
+            return operation.copy()
+
+    def _op_update(**kw) -> None:
+        with op_lock:
+            operation.update(**kw)
+
+    def _runtime_busy_tasks() -> list[str]:
+        snap = _op_snapshot()
+        if restarting:
+            return ["切换运行环境"]
+        if snap.get("running"):
+            phase = snap.get("phase") or "操作中"
+            return [f"运行环境：{phase}"]
+        return []
+
+    app.state.runtime_busy_tasks = _runtime_busy_tasks
+
+    def auth(request: Request):
         host = request.headers.get("host")
         if (not request.client or request.client.host != "127.0.0.1"
                 or host != f"127.0.0.1:{request.scope['server'][1]}"
                 or request.headers.get("origin") != "http://" + host
                 or not hmac.compare_digest(request.headers.get("x-runtime-key", "").encode(), capability.encode())):
             raise HTTPException(403, "请从当前桌面窗口操作")
+
+    def auth_host(request: Request):
+        if (not request.client or request.client.host != "127.0.0.1"
+                or not hmac.compare_digest(request.headers.get("x-milikara-desktop-token", "").encode(),
+                                           desktop_token.encode())):
+            raise HTTPException(403, "桌面宿主令牌无效")
 
     @app.middleware("http")
     async def gate(request, call_next):
@@ -85,7 +121,7 @@ def register(app, busy):
         if path.rstrip("/") in ("/api/desktop/update", "/api/desktop/rollback"):
             return JSONResponse({"detail": "此基座绑定应用与加速包，请使用匹配的完整安装包更新。"}, 409)
         async with guard:
-            if restarting or (path == "/api/desktop/restart" and operation.get("running")):
+            if restarting or (path == "/api/desktop/restart" and _op_snapshot().get("running")):
                 return JSONResponse({"detail": "正在切换运行环境"}, 409)
             changing += 1
         try:
@@ -95,12 +131,13 @@ def register(app, busy):
                 changing -= 1
 
     @app.get("/api/desktop/identity")
-    def identity():
+    def identity(request: Request):
+        auth_host(request)
         return dict(boot=boot, pid=os.getpid(), runtime_id=current, version=__version__,
                     python=sys.executable, instance=manager.instance)
 
     def progress(phase, received, total):
-        operation.update(phase=phase, received=received, total=total)
+        _op_update(phase=phase, received=received, total=total)
 
     def check():
         if cancel.is_set():
@@ -125,15 +162,18 @@ def register(app, busy):
                 manager.remove(rid)
             elif a.op == "clear":
                 manager.clear(rid)
-            operation.update(phase="已完成", code="ok")
+            _op_update(phase="已完成", code="ok")
         except InterruptedError:
-            operation.update(phase="已取消", code="cancelled")
+            _op_update(phase="已取消", code="cancelled")
+        except PermissionError:
+            _op_update(phase="失败", code="permission",
+                       error="目录或文件无写入权限（或正被占用），请检查权限后重试。")
         except Exception as exc:
-            operation.update(phase="失败", code="invalid" if isinstance(exc, Rejected) else "io",
-                             error=str(exc) if isinstance(exc, Rejected) else
-                             "请检查可用空间、文件权限和分卷是否完整，然后重试。")
+            _op_update(phase="失败", code="invalid" if isinstance(exc, Rejected) else "io",
+                       error=str(exc) if isinstance(exc, Rejected) else
+                       "请检查可用空间、文件权限和分卷是否完整，然后重试。")
         finally:
-            operation.update(running=False)
+            _op_update(running=False)
 
     @app.post("/api/desktop/runtime")
     async def runtime(request: Request, action: Action | None = None):
@@ -144,27 +184,31 @@ def register(app, busy):
             if action is None:
                 packs = []
                 for rid, m in manager.packs.items():
-                    test = manager.checked(rid, s["card"])
+                    probe_card, test = manager.last_probe(rid)
                     packs.append(dict(id=rid, vendor=m["vendor"], size=m["bytes"], space=required(m, True),
                                       offline_space=required(m, False), sources=m["sources"], driver=m["driver"],
-                                      installed=manager.folder_for(rid).exists(), torch=m["torch"],
-                                      detected=test["device"] if test else ""))
+                                      installed=win_io(manager.folder_for(rid)).exists(), torch=m["torch"],
+                                      detected=test["device"] if test else "", probe_card=probe_card))
                 return dict(current=current, previous=s.get("previous"), pending=s.get("pending"),
                             failed=s.get("failed"), error=s.get("error"), devices=devices, card=s["card"],
-                            overlay=manager.overlay, free=shutil.disk_usage(manager.folder).free,
-                            packs=packs, operation=operation.copy())
+                            overlay=manager.overlay, free=shutil.disk_usage(win_io(manager.folder)).free,
+                            packs=packs, obsolete=manager.obsolete_packs(), operation=_op_snapshot())
             a = action
+            snap = _op_snapshot()
             if a.op == "cancel":
-                if (operation.get("running") and operation.get("id") == a.operation
-                        and operation.get("runtime") == a.runtime and operation["cancellable"]):
+                if (snap.get("running") and snap.get("id") == a.operation
+                        and snap.get("runtime") == a.runtime and snap.get("cancellable")):
                     cancel.set()
                     return {"ok": True}
                 raise HTTPException(409, "操作已结束或无法取消")
-            if (a.runtime not in manager.packs and (a.runtime, a.op) != ("cpu", "activate")
+            obsolete = manager.obsolete_packs()
+            if (a.runtime not in manager.packs
+                    and (a.runtime, a.op) != ("cpu", "activate")
+                    and not (a.op == "remove" and a.runtime in obsolete)
                     or not 0 <= a.card <= 63):
                 raise HTTPException(400, "未知加速包或显卡")
             active = busy(request)["tasks"]
-            if changing or restarting or operation.get("running") or active:
+            if changing or restarting or snap.get("running") or active:
                 raise HTTPException(409, "请等待当前操作结束：" + "、".join(active or ["运行环境或项目正在使用中"]))
             if a.op == "activate":
                 if not callable(app.state.request_exit):
@@ -176,9 +220,11 @@ def register(app, busy):
                 restarting = True
                 return JSONResponse({"ok": True}, background=BackgroundTask(app.state.request_exit, 42))
             cancel.clear()
-            operation.clear()
-            operation.update(id=secrets.token_hex(12), runtime=a.runtime, running=True,
-                             cancellable=a.op in ("test", "import", "download"), phase="准备", received=0, total=0)
+            with op_lock:
+                operation.clear()
+                operation.update(id=secrets.token_hex(12), runtime=a.runtime, running=True,
+                                 cancellable=a.op in ("test", "import", "download"), phase="准备", received=0, total=0)
+                reply = operation.copy()
             threading.Thread(target=work, args=(a,), daemon=True).start()
-            return operation.copy()
+            return reply
     return True
