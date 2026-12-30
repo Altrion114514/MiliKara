@@ -359,3 +359,17 @@ function filenameFrom(cd: string | null): string | null {
   const m = /filename\s*=\s*"?([^";]+)"?/i.exec(cd);
   return m ? m[1] : null;
 }
+
+/** Only the verified native window has this per-boot capability. */
+export async function runtimeRequest<T>(action?: object): Promise<T> {
+  const key = (window as Window & { __mkRuntime?: string }).__mkRuntime;
+  if (!key) throw new Error('正在等待桌面宿主认证，请稍后重试。');
+  const result = await fetch('/api/desktop/runtime', {
+    method: 'POST', redirect: 'error', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-Runtime-Key': key },
+    body: JSON.stringify(action ?? null),
+  });
+  const data = await result.json();
+  if (!result.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '请检查加速包和显卡选择');
+  return data as T;
+}

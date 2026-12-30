@@ -1,6 +1,7 @@
 // 设置页：极简模式的一键流程用到的全部选项。每项修改立即保存到本机。
 
-import { ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
+import { RuntimePanel } from './RuntimePanel';
+import { Cpu, ArrowUpCircle, Bot, Crosshair, Download, Film, HardDrive, Headphones, Loader2, Scissors, Subtitles } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, applyDesktopUpdate, defaultDirs, isDesktopMode, readableError, restartDesktopApp, rollbackDesktopUpdate } from '@/lib/api';
 import { isLiveJob, pollJobWithRetry } from '@/lib/jobPoll';
@@ -42,6 +43,7 @@ const TABS = [
   { id: 'calibration', label: '开头对齐', icon: <Crosshair className="size-4" /> },
   { id: 'style', label: '字幕样式', icon: <Subtitles className="size-4" /> },
   { id: 'output', label: '输出视频', icon: <Film className="size-4" /> },
+  { id: 'runtime', label: '运行环境', icon: <Cpu className="size-4" /> },
   { id: 'storage', label: '存储空间', icon: <HardDrive className="size-4" /> },
   { id: 'about', label: '更新与反馈', icon: <ArrowUpCircle className="size-4" /> },
 ] as const;
@@ -57,10 +59,11 @@ function storedTab(): Tab {
 }
 
 function SettingsNav({ value, onChange }: { value: Tab; onChange: (t: Tab) => void }) {
+  const managed = useApp(s => s.info?.runtime_manager);
   return (
     <nav role="tablist" aria-label="设置分类" aria-orientation="vertical" onKeyDown={(e) => arrowNav(e, 'tab')}
       className="-mx-4 flex gap-1 overflow-x-auto px-4 pb-1 md:sticky md:top-0 md:mx-0 md:flex-col md:overflow-visible md:px-0 md:pb-0">
-      {TABS.map((t) => (
+      {TABS.filter(t => t.id !== 'runtime' || managed).map((t) => (
         <button key={t.id} type="button" role="tab" aria-selected={value === t.id} tabIndex={value === t.id ? 0 : -1}
           onClick={() => onChange(t.id)}
           className={cn('focus-ring flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] font-medium whitespace-nowrap transition',
@@ -77,7 +80,8 @@ export function SimpleSettings() {
   const settingsError = useSimple((s) => s.settingsError);
   const info = useApp((s) => s.info);
   const [retrying, setRetrying] = useState(false);
-  const [tab, setTabState] = useState<Tab>(storedTab);
+  const [selected, setTabState] = useState<Tab>(storedTab);
+  const tab = selected === 'runtime' && !info?.runtime_manager ? 'ai' : selected;
   // the 导出目录 placeholder shows the default folder; fetched only for that tab
   const [defaultExportDir, setDefaultExportDir] = useState('');
   useEffect(() => {
@@ -126,6 +130,7 @@ export function SimpleSettings() {
       <div className="grid items-start gap-6 md:grid-cols-[168px_minmax(0,1fr)]">
         <SettingsNav value={tab} onChange={setTab} />
         <div className="min-w-0 space-y-6">
+          {tab === 'runtime' && <RuntimePanel />}
           {tab === 'ai' && (
             <div className="space-y-6">
               <Card>
@@ -332,7 +337,7 @@ function UpdateCard({ enabled }: { enabled: boolean }) {
   const [stagedVersion, setStagedVersion] = useState<string | null>(null);
   const [fullInstallerNotice, setFullInstallerNotice] = useState<{ message: string; url?: string } | null>(null);
 
-  const canInAppUpdate = Boolean(info?.in_app_update || appInfo?.install_mode === 'installed') && isDesktopMode();
+  const canInAppUpdate = !appInfo?.runtime_manager && Boolean(info?.in_app_update || appInfo?.install_mode === 'installed') && isDesktopMode();
 
   const checkNow = () => run(async () => {
     setChecking(true);

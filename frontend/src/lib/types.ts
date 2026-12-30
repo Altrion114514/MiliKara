@@ -621,6 +621,7 @@ export interface AudioReadingOutput {
 export interface Info {
   version: string;
   desktop?: boolean;
+  runtime_manager?: boolean;
   install_mode?: 'installed' | 'portable' | 'source';
   backends: { name: string; description: string; languages: string[]; available: boolean; default_model: string | null; license: string; missing?: string[] }[];
   separation_presets: { name: string; model_filename: string; architecture: string; notes: string; license_note: string; downloaded?: boolean; download_mb?: number | null }[];
