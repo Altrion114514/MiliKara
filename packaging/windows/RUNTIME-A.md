@@ -1,6 +1,11 @@
 # Windows x64 独立运行环境（A2）
 
-本轮为本地预检。给 AMD 的输入是同一源码和同一 wheel。仅有 CUDA 清单时不能作为跨机候选。保留 R12 安装和历史标签。工作流手动选 runtime-a 只生成构建输入，旧发布流程会写远端，勿用于本轮。
+本轮为本地预检（当前最新开发预检候选 `a2-p2-dev-nv-preflight`）。给 AMD 的输入是同一源码和同一 wheel。仅有 CUDA 清单时不能作为跨机候选。保留 R12 安装和历史标签。工作流手动选 runtime-a 只生成构建输入，旧发布流程会写远端，勿用于本轮。
+
+- 宿主、CLI 与推理子进程统一设置 `PYTHONDONTWRITEBYTECODE=1`、`PYTHONSAFEPATH=1`，并将 `PYTHONPYCACHEPREFIX` 与 `NUMBA_CACHE_DIR` 重定向到用户目录 `cache/pycache` 与 `cache/numba`，避免向安装目录或已校验的 GPU 运行时树写入 `.pyc` / `.nbc` / `.nbi` 缓存。
+- Windows 文件操作支持超过 260 字符的长路径，清理仅针对带归属记录的目录且拒绝跟随重解析点/目录联接。
+- 基座版本变更（升级/回退）后自动切回内置 CPU，并在「设置 → 运行环境」提供旧版遗留加速包的一键清理入口。
+- AMD ROCm 打包校验要求全部 11 个目标架构同时具备 `torch` 与 `rocm-sdk` 对应包及家族共享包（`gfx110x`、`gfx115x`、`gfx12-0`）。
 
 ## 构建输入
 

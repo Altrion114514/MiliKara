@@ -6,11 +6,11 @@ import { fmtBytes } from '@/lib/format';
 
 type Pack = {
   id: string; vendor: string; size: number; space: number; offline_space: number; sources: string[];
-  installed: boolean; torch: string; driver: string; detected: string;
+  installed: boolean; torch: string; driver: string; detected: string; probe_card?: number | null;
 };
 type Status = {
   current: string; devices: string[]; packs: Pack[]; card: number; error?: string; free: number;
-  overlay: boolean; failed?: string; pending?: string;
+  overlay: boolean; failed?: string; pending?: string; obsolete?: string[];
   operation: { id?: string; runtime: string; running: boolean; phase?: string; received: number;
     total: number; error?: string; cancellable: boolean };
 };
@@ -27,7 +27,10 @@ export function RuntimePanel() {
     async function refresh() {
       try {
         const next = await runtimeRequest<Status>();
-        if (!stopped) setStatus(next);
+        if (!stopped) {
+          setStatus(next);
+          setError('');
+        }
       } catch (e) {
         if (!stopped && !restarting) setError((e as Error).message);
       }
@@ -54,6 +57,7 @@ export function RuntimePanel() {
 
   const task = s?.operation;
   const busy = sending || restarting || task?.running;
+  const selectedCard = card ?? s?.card ?? 0;
   return <div className="space-y-4">
     <Card>
       <CardHeader title="运行环境" icon={<Cpu className="size-4" />}
@@ -71,7 +75,7 @@ export function RuntimePanel() {
           <p className="text-muted">系统显示设备 · {s.devices.join('、') || '未识别'}。实际可用设备以预检结果为准。</p>
           <label>目标显卡序号（按所选厂商从 0 开始）
             <input type="number" min={0} max={63} className="ml-2 w-16 rounded border bg-transparent px-2 py-1"
-              value={card ?? s.card} disabled={busy} onChange={e => setCard(Number(e.target.value))} />
+              value={selectedCard} disabled={busy} onChange={e => setCard(Number(e.target.value))} />
           </label>
           {restarting && <p role="status">正在重启并验证新环境…</p>}
           {task?.phase && <div className="space-y-2" role="status">
@@ -83,14 +87,26 @@ export function RuntimePanel() {
         </>}
       </CardBody>
     </Card>
+    {s?.obsolete && s.obsolete.length > 0 && <Card>
+      <CardHeader title="旧版基础安装包遗留的加速包" icon={<HardDrive className="size-4" />}
+        description="这些加速包与当前基础版本不匹配，不会自动加载，可安全清理以释放磁盘空间。" />
+      <CardBody className="space-y-2 text-sm">
+        {s.obsolete.map(id => <div key={id} className="flex items-center justify-between gap-3">
+          <span>{id}</span>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act('remove', id)}>清理</Button>
+        </div>)}
+      </CardBody>
+    </Card>}
     {s?.packs.map(p => {
       const preferred = s.devices.some(d => (p.vendor === 'cuda' ? /nvidia/i : /radeon|amd/i).test(d));
+      const probeMismatch = p.installed && p.probe_card != null && p.probe_card !== selectedCard;
       return <Card key={p.id}>
         <CardHeader title={p.vendor === 'cuda' ? 'NVIDIA · CUDA' : 'AMD · ROCm'} icon={<HardDrive className="size-4" />}
           description={p.id + ' · Torch ' + p.torch + (p.installed ? ' · 已安装' : '')} />
         <CardBody className="space-y-3 text-sm">
           <p>{preferred && '系统检测到匹配厂商，建议预检。'}{p.driver}</p>
-          {p.detected && <p>算子预检通过 · {p.detected}。实际推理设备请查看任务结果。</p>}
+          {p.detected && <p>算子预检通过（卡 {p.probe_card ?? 0}）· {p.detected}。实际推理设备请查看任务结果。</p>}
+          {probeMismatch && <p className="text-xs text-muted">当前选择的显卡序号为 {selectedCard}，与上次预检（卡 {p.probe_card}）不同，启用前请重新预检。</p>}
           {!p.installed && <p className="text-muted">下载量 {fmtBytes(p.size)} · 离线导入需 {fmtBytes(p.offline_space)}
             {p.sources.length > 0 && ' · 在线安装需 ' + fmtBytes(p.space)}</p>}
           <div className="flex flex-wrap gap-2">
@@ -103,7 +119,7 @@ export function RuntimePanel() {
             </>}
             {p.installed && <>
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => void act('test', p.id)}>预检显卡</Button>
-              {(s.current !== p.id || (card ?? s.card) !== s.card) &&
+              {(s.current !== p.id || selectedCard !== s.card) &&
                 <Button size="sm" disabled={busy} onClick={() => void act('activate', p.id)}>启用并重启</Button>}
               {s.current !== p.id && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act('remove', p.id)}>卸载加速包</Button>}
             </>}

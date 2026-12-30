@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,9 +23,25 @@ from notes import installed_notes, encode as notes_bytes
 
 ARCH = ["gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151",
         "gfx1152", "gfx1153", "gfx1200", "gfx1201"]
+ROCM_FAMILIES = ["gfx110x", "gfx115x", "gfx12-0"]
 PYPI = "https://pypi.org/simple/"
 TORCH = {"rocm": "https://stable.repo.amd.com/rocm/whl-next/",
          "cuda": "https://download.pytorch.org/whl/cu128", "cpu": "https://download.pytorch.org/whl/cpu"}
+
+
+def verify_rocm_packages(packages: dict[str, str]) -> None:
+    """Require per-arch torch + rocm-sdk packages and shared family packages."""
+    norm = {re.sub(r"[-_.]+", "-", name.lower()) for name in packages}
+    missing = []
+    for arch in ARCH:
+        if not any("torch" in p and arch in p for p in norm):
+            missing.append(f"torch:{arch}")
+        if not any("rocm-sdk" in p and arch in p for p in norm):
+            missing.append(f"rocm-sdk:{arch}")
+    for fam in ROCM_FAMILIES:
+        if not any(fam in p for p in norm):
+            missing.append(f"family:{fam}")
+    require(not missing, "缺少 AMD 架构或家族包：" + ", ".join(missing))
 
 
 def install_wheel(root, wheel):
@@ -73,8 +90,7 @@ def package(a):
     packages = json.loads(subprocess.check_output([py, "-I", "-B", "-c", code]))
     versions = {k: check[k] for k in ("app", "python", "torch", "torchvision", "transformers", "separator")}
     if vendor == "rocm":
-        require(all(any(arch in p.lower() or arch[:6]+"x" in p.lower() for p in packages)
-                    for arch in ARCH), "缺少 AMD 架构包，请核对全量 SDK")
+        verify_rocm_packages(packages)
     files = inventory(root / "python")
     require(all(name in files for name in ("python.exe", "vcruntime140.dll", "msvcp140.dll")), "缺少 VC 运行库")
     if vendor == "cpu":
