@@ -75,16 +75,24 @@ set "FONTCONFIG_FILE=%APP%ffmpeg\etc\fonts\fonts.conf"
 set "HF_HUB_OFFLINE=1"
 set "TRANSFORMERS_OFFLINE=1"
 
+set "ENTRY=kara_align.cli"
+if defined KARA_ALIGN_BUNDLED_MODELS if exist "%APP%runtimes.json" set "ENTRY=kara_align.runtime_a cli"
+if not "%ENTRY%"=="kara_align.cli" set "PYTHONSAFEPATH=1"
 if not "%~1"=="" goto cli
 
 title MiliKara
 set "OPEN=--open"
 if defined MILIKARA_NO_BROWSER set "OPEN="
 if defined KIRAKARA_NO_BROWSER set "OPEN="
-"%PY%" -m kara_align.cli serve --port auto %OPEN%
+"%PY%" -I -B -X utf8 -m %ENTRY% serve --port auto %OPEN%
 if errorlevel 1 pause
 exit /b
 
 :cli
+if "%ENTRY%"=="kara_align.cli" goto legacy_cli
+"%PY%" -I -B -X utf8 -m %ENTRY% %*
+exit /b %errorlevel%
+
+:legacy_cli
 "%PY%" -m kara_align.cli %*
 exit /b %errorlevel%

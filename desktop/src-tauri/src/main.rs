@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod runtime;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::env;
@@ -30,6 +31,7 @@ struct BackendState {
     shutting_down: AtomicBool,
     force_close: AtomicBool,
     token: String,
+    capability: Mutex<Option<String>>,
     child_pid: Mutex<Option<u32>>,
     #[cfg(windows)]
     job_handle: usize,
@@ -75,6 +77,13 @@ fn main() {
     if args.iter().any(|a| a == "--check-runtime") {
         match locate_runtime() {
             Ok(rt) => {
+                if runtime::managed(&rt) {
+                    match runtime::check(&rt,args.iter().any(|a| a == "--force-cpu")) {
+                        Ok(out) => print!("{out}"),
+                        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                    }
+                    return;
+                }
                 println!(
                     "{}",
                     serde_json::json!({
@@ -99,6 +108,7 @@ fn main() {
         shutting_down: AtomicBool::new(false),
         force_close: AtomicBool::new(false),
         token,
+        capability: Mutex::new(None),
         child_pid: Mutex::new(None),
         #[cfg(windows)]
         job_handle: create_kill_on_close_job(),
@@ -120,6 +130,7 @@ fn main() {
         .setup(move |app| {
             let nav_handle = app.handle().clone();
             let nav_state = Arc::clone(&setup_state);
+            let page_state = Arc::clone(&setup_state);
 
             let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("MiliKara")
@@ -127,6 +138,16 @@ fn main() {
                 .min_inner_size(960.0, 640.0)
                 .center()
                 .initialization_script(INIT_EXTERNAL_LINKS_JS)
+                .on_page_load(move |win, payload| {
+                    let port = page_state.port.load(Ordering::SeqCst);
+                    if port != 0 && payload.url().as_str() == format!("http://127.0.0.1:{port}/") {
+                        if let Some(key) = page_state.capability.lock().unwrap().as_ref() {
+                            let _ = win.eval(&format!(
+                                "if(location.origin==='http://127.0.0.1:{port}') window.__mkRuntime='{key}'"
+                            ));
+                        }
+                    }
+                })
                 .on_navigation(move |nav_url| {
                     let scheme = nav_url.scheme();
                     if matches!(scheme, "tauri" | "about" | "blob" | "data") {
@@ -209,97 +230,117 @@ fn supervise_backend(
     win: tauri::WebviewWindow,
     state: Arc<BackendState>,
 ) {
-    let rt = match locate_runtime() {
-        Ok(rt) => rt,
-        Err(err) => {
-            show_splash_error(&win, "未找到内置 Python 运行环境", &err);
-            return;
-        }
-    };
+    if let Err(error) = supervise(&win, &state) {
+        let _ = win.eval("document.getElementById('runtime-wait')?.remove()");
+        show_splash_error(&win, "本地服务未能正常就绪", &error);
+    }
+}
 
-    let port = match pick_free_port(8765, 8799) {
-        Ok(p) => p,
-        Err(err) => {
-            show_splash_error(&win, "无法分配本地服务端口", &err);
-            return;
+fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), String> {
+    let mut broker = None;
+    let mut attempted = false;
+    while !state.shutting_down.load(Ordering::SeqCst) {
+        let mut rt = locate_runtime()?;
+        if broker.is_none() && runtime::managed(&rt) {
+            broker = Some(runtime::Broker::open(&rt, env::args().any(|a| a == "--force-cpu"))?);
         }
-    };
-    state.port.store(port, Ordering::SeqCst);
-
-    loop {
-        if state.shutting_down.load(Ordering::SeqCst) {
-            break;
-        }
-        let log_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
-        let mut child = match spawn_python(&rt, port, &state.token, Arc::clone(&log_tail)) {
+        let selection = broker.as_mut().map(|b| b.select()).transpose()?;
+        if let Some(s) = &selection { rt.python = s.python.clone(); }
+        let port = pick_free_port(8765, 8799)?;
+        let log_tail = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
+        let result = spawn_python(&rt, port, &state.token, Arc::clone(&log_tail), selection.as_ref());
+        let mut child = match result {
             Ok(c) => c,
             Err(err) => {
-                show_splash_error(&win, "启动后台进程失败", &err);
-                return;
+                if selection.as_ref().is_some_and(|s| s.recoverable(attempted)) {
+                    attempted = true;
+                    broker.as_mut().unwrap().send("fail")?;
+                    continue;
+                }
+                return Err(err);
             }
         };
         let pid = child.id();
         #[cfg(windows)]
-        if !assign_child_to_job(state.job_handle, &child) {
-            let msg = format!(
-                "[MiliKara] Warning: failed to assign backend child process (pid={pid}) to Windows Job object; child cleanup on crash may be incomplete."
-            );
-            eprintln!("{msg}");
-            if let Ok(mut buf) = log_tail.lock() {
-                if buf.len() >= 60 {
-                    buf.pop_front();
-                }
-                buf.push_back(msg);
-            }
+        if !assign_child_to_job(state.job_handle, &child) && selection.is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法监管进程树，已停止启动。请检查系统权限。".into());
         }
         *state.child_pid.lock().unwrap() = Some(pid);
-
-        let url = format!("http://127.0.0.1:{port}/");
-        if !wait_until_ready(&mut child, port, Duration::from_secs(120)) {
+        let ready = wait_until_ready(&mut child, port, Duration::from_secs(120), selection.as_ref());
+        if !ready || state.shutting_down.load(Ordering::SeqCst) {
             *state.child_pid.lock().unwrap() = None;
-            if state.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            let logs = collect_logs(&log_tail);
-            show_splash_error(
-                &win,
-                "本地服务未能正常就绪",
-                &if logs.is_empty() {
-                    "后台进程提前退出或等待超时（120 秒）。".to_string()
-                } else {
-                    logs
-                },
-            );
-            return;
-        }
-
-        let nav_js = format!(
-            "window.location.replace({});",
-            serde_json::to_string(&url).unwrap_or_else(|_| format!("\"{url}\""))
-        );
-        let _ = win.eval(&nav_js);
-
-        let status = child.wait();
-        *state.child_pid.lock().unwrap() = None;
-        if state.shutting_down.load(Ordering::SeqCst) {
-            break;
-        }
-        match status {
-            Ok(s) if s.code() == Some(RESTART_EXIT_CODE) => {
-                // Intentional hot-restart after ~1 MB in-app overlay update
-                thread::sleep(Duration::from_millis(250));
+            drain_backend(state, &mut child)?;
+            if state.shutting_down.load(Ordering::SeqCst) { break; }
+            if selection.as_ref().is_some_and(|s| s.recoverable(attempted)) {
+                attempted = true;
+                broker.as_mut().unwrap().send("fail")?;
                 continue;
             }
-            _ => break,
+            return Err(format!("启动超时、进程提前退出或身份不符。请检查安装。\\n{}", collect_logs(&log_tail)));
         }
+        if let Some(b) = broker.as_mut() {
+            if let Err(e) = b.commit() {
+                drain_backend(state, &mut child)?;
+                return Err(e);
+            }
+        }
+        *state.capability.lock().unwrap() = selection.as_ref().map(|s| s.token.clone());
+        state.port.store(port, Ordering::SeqCst);
+        let _ = win.eval(&format!("window.location.replace('http://127.0.0.1:{port}/');"));
+        let status = child.wait();
+        state.port.store(0, Ordering::SeqCst);
+        *state.capability.lock().unwrap() = None;
+        *state.child_pid.lock().unwrap() = None;
+        if state.shutting_down.load(Ordering::SeqCst) { break; }
+        if status.map_err(|e|e.to_string())?.code() != Some(RESTART_EXIT_CODE) { break; }
+        if let Some(b) = broker.as_mut() {
+            drain_backend(state, &mut child)?;
+            // The old WebUI would otherwise show an alarming disconnect banner while hashing.
+            let _ = win.eval(r#"{
+                const wait = document.createElement('div');
+                wait.style.cssText = 'position:fixed;inset:0;display:grid;place-content:center;z-index:2147483647;background:#101321;color:#eee;font:16px system-ui';
+                wait.id = 'runtime-wait';
+                wait.textContent = '正在校验运行环境并重新启动，请稍候…';
+                document.body.appendChild(wait);
+            }"#);
+            b.send("restart")?;
+        }
+        attempted = false;
+        thread::sleep(Duration::from_millis(250));
     }
+    Ok(())
+}
+
+fn drain_backend(_state: &BackendState, child: &mut Child) -> Result<(),String> {
+    #[cfg(windows)]
+    if _state.job_handle != 0 {
+        unsafe {
+            let job = _state.job_handle as *mut _;
+            win_job::TerminateJobObject(job, 1);
+            for _ in 0..100 {
+                // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses
+                let mut accounting = [0u32;12];
+                if win_job::QueryInformationJobObject(job,1,accounting.as_mut_ptr() as *mut _,48,
+                    std::ptr::null_mut()) != 0 && accounting[10] == 0
+                    && matches!(child.try_wait(),Ok(Some(_))) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        return Err("无法确认旧进程树已退出，请关闭 MiliKara 后再试。".into());
+    }
+    kill_process_tree(child.id());
+    child.wait().map(|_|()).map_err(|e|e.to_string())
 }
 
 fn show_splash_error(win: &tauri::WebviewWindow, title: &str, detail: &str) {
     let t = serde_json::to_string(title).unwrap_or_else(|_| "\"启动失败\"".into());
     let d = serde_json::to_string(detail).unwrap_or_else(|_| "\"未知错误\"".into());
     let _ = win.eval(&format!(
-        "if (window.__milikaraShowError) window.__milikaraShowError({t}, {d});"
+        "if (window.__milikaraShowError) window.__milikaraShowError({t}, {d}); else {{ document.body.replaceChildren(); document.body.style.cssText='padding:36px;white-space:pre-wrap'; document.body.textContent={t}+'\\n'+{d}; }}"
     ));
 }
 
@@ -526,6 +567,7 @@ fn spawn_python(
     port: u16,
     token: &str,
     log_tail: Arc<Mutex<VecDeque<String>>>,
+    selection: Option<&runtime::Selection>,
 ) -> Result<Child, String> {
     let home = kara_align_home();
     let ffmpeg_dir = rt.root.join("ffmpeg").join("bin");
@@ -533,6 +575,19 @@ fn spawn_python(
     let fontconfig = rt.root.join("ffmpeg").join("etc").join("fonts").join("fonts.conf");
 
     let mut cmd = Command::new(&rt.python);
+    if let Some(s) = selection {
+        cmd.args(["-I", "-B", "-X", "utf8"])
+            .env("PYTHONSAFEPATH", "1")
+            .env("MILIKARA_BOOT", &s.boot)
+            .env("MILIKARA_PACKAGE", &s.runtime_id)
+            .env("MILIKARA_CAPABILITY", &s.token)
+            .env("MILIKARA_SESSION", &s.session)
+            .env_remove("CUDA_VISIBLE_DEVICES").env_remove("HIP_VISIBLE_DEVICES")
+            .env_remove("ROCR_VISIBLE_DEVICES");
+        if s.vendor != "cpu" {
+            cmd.env(if s.vendor == "rocm" { "HIP_VISIBLE_DEVICES" } else { "CUDA_VISIBLE_DEVICES" }, s.card.to_string());
+        }
+    }
     cmd.current_dir(&rt.root)
         .args([
             "-m",
@@ -604,7 +659,8 @@ fn spawn_python(
                 cmd.env("KARA_ALIGN_MODELS", safe_home.join("models"));
             }
         }
-        if let Some(overlay_site) = active_overlay_site_packages(&safe_home, &rt.root) {
+        if selection.is_some() { cmd.env_remove("PYTHONPATH"); }
+        else if let Some(overlay_site) = active_overlay_site_packages(&safe_home, &rt.root) {
             cmd.env("PYTHONPATH", overlay_site);
         } else {
             cmd.env_remove("PYTHONPATH");
@@ -664,14 +720,16 @@ fn pick_free_port(first: u16, last: u16) -> Result<u16, String> {
     Err(format!("本地端口 {first}–{last} 均被占用，请关闭占用端口的程序后重试。"))
 }
 
-fn wait_until_ready(child: &mut Child, port: u16, timeout: Duration) -> bool {
+fn wait_until_ready(child: &mut Child, port: u16, timeout: Duration, selection: Option<&runtime::Selection>) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return false;
         }
-        if let Some((status, _)) = http_local_request(port, "GET", "/api/info", None, Duration::from_secs(5)) {
-            if status == 200 {
+        let path = if selection.is_some() { "/api/desktop/identity" } else { "/api/info" };
+        if let Some((status, body)) = http_local_request(port, "GET", path, None, Duration::from_secs(5)) {
+            if status == 200 && selection.map_or(true, |s| s.matches(child.id(), &body))
+                && matches!(child.try_wait(), Ok(None)) {
                 return true;
             }
         }
@@ -817,6 +875,8 @@ mod win_job {
             info_len: u32,
         ) -> i32;
         pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        pub fn QueryInformationJobObject(job: *mut c_void, class: u32, data: *mut c_void, size: u32, len: *mut u32) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
         pub fn GetLastError() -> u32;
     }

@@ -32,6 +32,7 @@ frontend/*.tsbuildinfo
 
 # desktop native host build output
 desktop/src-tauri/target/
+desktop/src-tauri/gen/
 *.dmg
 
 # third-party tools deployed locally for comparison
