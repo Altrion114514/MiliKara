@@ -103,6 +103,7 @@ def build_installer(
             cmd = [
                 str(iscc),
                 "/Qp",
+                *(["/DRuntimeA=1"] if (app_dir / "runtimes.json").is_file() else []),
                 f"/DMyAppVersion={version}",
                 f"/DMyAppVersionNumeric={numeric_version(version)}",
                 f"/DMyVariant={variant}",
@@ -122,7 +123,7 @@ def build_installer(
                 return []
         return sorted(p for p in out_dir.glob(f"{base_name}*") if p.suffix.lower() in (".exe", ".bin"))
 
-    force_span = variant != "cpu"
+    force_span = variant != "cpu" or (app_dir / "runtimes.json").is_file()
     built = _run_iscc(force_span)
     if not force_span and (not built or any(p.stat().st_size >= GITHUB_ASSET_LIMIT for p in built)):
         print("==> Single-file installer exceeded 2 GiB limit; retrying with DiskSpanning=yes…", flush=True)

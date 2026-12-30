@@ -13,8 +13,8 @@ on:
       variants:
         description: 要打包的版本
         type: choice
-        options: [all, cpu, cuda, rocm]
-        default: all
+        options: [runtime-a, all, cpu, cuda, rocm]
+        default: runtime-a
   push:
     tags: ["v*"]
 
@@ -59,7 +59,35 @@ jobs:
       - name: pytest
         run: .venv\Scripts\python -m pytest -q
 
+  # A2 is built in two steps on the GPU machines, then sealed on DEV. Never
+  # publish an incomplete set or invoke the legacy preview replacement job.
+  runtime-a:
+    if: github.event_name == 'workflow_dispatch' && inputs.variants == 'runtime-a'
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run build
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - run: cargo build --locked --release --manifest-path desktop/src-tauri/Cargo.toml
+      - run: uv build --wheel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-a-build-inputs
+          path: |
+            dist/*.whl
+            desktop/src-tauri/target/release/MiliKara.exe
+
   release:
+    if: github.event_name != 'workflow_dispatch' || inputs.variants != 'runtime-a'
     needs: test
     runs-on: ubuntu-latest
     outputs:

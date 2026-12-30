@@ -36,7 +36,13 @@
 #endif
 
 [Setup]
+#ifdef RuntimeA
+AppId={{289B6BD7-250B-436E-9DB9-FBD3587BE445}
+#define AppFolder "MiliKara A"
+#else
 AppId={{8D4F6E2A-5B91-4C7E-9A34-61F02C9E1B45}
+#define AppFolder "MiliKara"
+#endif
 AppName=MiliKara
 AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyAppVersionNumeric}
@@ -44,7 +50,7 @@ AppPublisher=MiliKara Contributors
 AppPublisherURL=https://github.com/BilyHurington/MiliKara
 AppSupportURL=https://github.com/BilyHurington/MiliKara
 AppUpdatesURL=https://github.com/BilyHurington/MiliKara/releases
-DefaultDirName={autopf}\MiliKara
+DefaultDirName={autopf}\{#AppFolder}
 DefaultGroupName=MiliKara
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -90,13 +96,13 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 
 [Files]
 ; Full runtime from the verified portable build, excluding the portable-only updater script
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "更新.bat,update\*"
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "更新.bat,update\*,install-mode.json"
 ; Mark this installation as "installed" so user-downloaded extra models & ~1 MB hot updates live in %USERPROFILE%\.kara_align
 Source: "{#MyMarkerDir}\install-mode.json"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\MiliKara"; Filename: "{app}\MiliKara.exe"; IconFilename: "{app}\MiliKara.exe"
-Name: "{autodesktop}\MiliKara"; Filename: "{app}\MiliKara.exe"; IconFilename: "{app}\MiliKara.exe"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppFolder}"; Filename: "{app}\MiliKara.exe"; IconFilename: "{app}\MiliKara.exe"
+Name: "{autodesktop}\{#AppFolder}"; Filename: "{app}\MiliKara.exe"; IconFilename: "{app}\MiliKara.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\MiliKara.exe"; Description: "立即启动 MiliKara"; Flags: nowait postinstall skipifsilent
@@ -105,6 +111,36 @@ Filename: "{app}\MiliKara.exe"; Description: "立即启动 MiliKara"; Flags: now
 const
   WEBVIEW2_CLIENT_GUID = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WEBVIEW2_BOOTSTRAPPER_URL = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+
+#ifdef RuntimeA
+function IsDirEmpty(const Target: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Target) + '*', Entry) then
+  begin
+    try
+      repeat
+        if (Entry.Name <> '.') and (Entry.Name <> '..') then
+        begin
+          Result := False;
+          Break;
+        end;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if DirExists(ExpandConstant('{app}')) and not IsDirEmpty(ExpandConstant('{app}')) then
+    Result := '请选择空目录。升级前请先卸载旧版并保留用户数据，禁止在已有 Python 环境中混装。';
+end;
+#endif
 
 function HasWebView2Runtime(): Boolean;
 var

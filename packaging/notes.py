@@ -29,6 +29,16 @@ def render(platform: str, variant: str | None, version: str) -> str:
     return text.replace("@VERSION@", version).replace("@VARIANT_LABEL@", label).replace("@VARIANT_NOTE@", note)
 
 
+def installed_notes(version: str) -> str:
+    text = render("windows", "cpu", version)
+    return (text.split("   绿色便携版")[0] +
+            "2. 内置 CPU 可离线分离、对齐和烧录。设置 → 运行环境 → 选择加速包，下载或导入含清单和分卷的目录。预检后保存项目并确认重启。\n"
+            "3. 退出桌面后可用 MiliKara.bat --help。启动异常时运行 MiliKara.exe --force-cpu。\n"
+            "4. 项目、设置和加速包在用户目录 .kara_align 或 KARA_ALIGN_HOME 下。卸载前可在设置切回 CPU 并移除加速包。\n"
+            "5. 更新请使用完整安装程序和空目录，不要混装旧版。需要 Microsoft Edge WebView2。\n\n四、许可"
+            + text.split("四、许可")[1])
+
+
 def render_macos_dmg(version: str) -> str:
     return f"""MiliKara（macOS · Apple 芯片）桌面安装版  {version}
 ======================================================
