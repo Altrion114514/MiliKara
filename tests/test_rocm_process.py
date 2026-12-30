@@ -1140,6 +1140,46 @@ def test_posix_reap_checks_group_even_when_root_already_exited(monkeypatch):
     assert signals == [9, 0]
 
 
+def test_darwin_posix_reap_handles_transient_zombie_eperm(monkeypatch):
+    proc = FakeProc(pid=814, returncode=0)
+    calls: list[int] = []
+
+    def fake_killpg(pgid, sig):
+        assert pgid == 814
+        calls.append(sig)
+        if sig == 9 or len(calls) == 2:
+            raise PermissionError(1, "Operation not permitted")
+        raise ProcessLookupError
+
+    monkeypatch.setattr(RP.sys, "platform", "darwin")
+    monkeypatch.setattr(RP.os, "killpg", fake_killpg, raising=False)
+    monkeypatch.setattr(RP.signal, "SIGKILL", 9, raising=False)
+    errors: list[str] = []
+    rc = RP._reap_posix_group(
+        proc, 814, 0, time.monotonic() + 0.2, errors,
+    )
+    assert rc == 0 and errors == []
+    assert calls == [9, 0, 0]
+
+
+def test_darwin_posix_reap_fails_on_persistent_eperm(monkeypatch):
+    proc = FakeProc(pid=815, returncode=0)
+
+    def fake_killpg(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(RP.sys, "platform", "darwin")
+    monkeypatch.setattr(RP.os, "killpg", fake_killpg, raising=False)
+    monkeypatch.setattr(RP.signal, "SIGKILL", 9, raising=False)
+    errors: list[str] = []
+    rc = RP._reap_posix_group(
+        proc, 815, 0, time.monotonic() + 0.05, errors,
+    )
+    assert rc == 0
+    assert any("终止进程组失败" in e for e in errors)
+    assert any("确认进程组退出失败" in e for e in errors)
+
+
 def test_emergency_posix_requires_group_gone_within_budget(monkeypatch):
     proc = FakeProc(pid=813, returncode=None)
     worker = RP.ManagedWorker(

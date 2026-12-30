@@ -365,6 +365,7 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn drain_backend(state: &BackendState, child: &mut Child) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -492,6 +493,7 @@ fn norm_lexical(path: &Path) -> PathBuf {
             env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
         }
     });
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut s = resolved.to_string_lossy().to_string();
     #[cfg(windows)]
     {

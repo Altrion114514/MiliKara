@@ -1576,16 +1576,27 @@ def _reap_windows_degraded(
 
 
 def _wait_posix_group_gone(pgid: int, deadline: float) -> str:
+    last_error = "进程组在清理期限内未退出"
     while True:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return ""
+        except PermissionError as exc:
+            # On macOS (XNU), killpg(pgid, 0) returns EPERM while a zombie group
+            # leader has exited but has not yet been reaped. Poll until ESRCH or
+            # deadline instead of failing immediately on transient EPERM.
+            err_msg = f"确认进程组退出失败：{type(exc).__name__}: {exc}"
+            if sys.platform != "darwin":
+                return err_msg
+            last_error = err_msg
         except Exception as exc:
             return f"确认进程组退出失败：{type(exc).__name__}: {exc}"
+        else:
+            last_error = "进程组在清理期限内未退出"
         remaining = _remaining(deadline)
         if remaining <= 0:
-            return "进程组在清理期限内未退出"
+            return last_error
         time.sleep(min(0.02, remaining))
 
 
@@ -1594,10 +1605,18 @@ def _reap_posix_group(
     deadline: float, errors: list[str],
 ) -> Optional[int]:
     kill_failed = False
+    kill_perm_error = ""
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError as exc:
+        kill_failed = True
+        msg = f"终止进程组失败：{type(exc).__name__}: {exc}"
+        if sys.platform == "darwin":
+            kill_perm_error = msg
+        else:
+            errors.append(msg)
     except Exception as exc:
         kill_failed = True
         errors.append(f"终止进程组失败：{type(exc).__name__}: {exc}")
@@ -1618,7 +1637,11 @@ def _reap_posix_group(
     # including when a late poll (outside this helper) finds the exit code.
     error = _wait_posix_group_gone(pgid, deadline)
     if error:
+        if kill_perm_error:
+            errors.append(kill_perm_error)
         errors.append(error)
+    elif kill_perm_error and rc is None:
+        errors.append(kill_perm_error)
     return rc
 
 

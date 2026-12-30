@@ -165,7 +165,7 @@ impl Drop for Broker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LaunchOutcome {
     Committed,
@@ -173,7 +173,7 @@ pub(super) enum LaunchOutcome {
     Fail(String),
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn decide_launch_outcome(
     ready: bool,
     selection: &Selection,
@@ -274,7 +274,10 @@ mod tests {
                 let _ = s.write_all(resp.as_bytes());
             }
         });
+        #[cfg(windows)]
         let mut child = Command::new("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep").arg("3").spawn().unwrap();
         let sel = sample_sel("cuda-a2", "C:/x/python.exe", "expected-boot", "inst1");
         assert!(!wait_until_ready(&mut child, port, Duration::from_millis(700), Some(&sel), Some("tok")));
         let _ = child.kill();
