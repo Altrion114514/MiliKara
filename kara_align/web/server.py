@@ -494,6 +494,7 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
         return {
             "version": __version__,
             "desktop": desktop_mode,
+            "runtime_manager": runtime_manager,
             "install_mode": detect_install_mode(),
             "backends": list_backends(),
             "separation_presets": preset_dicts(),
@@ -764,10 +765,13 @@ def create_app(root: Optional[Path] = None, jobs: Optional[JobManager] = None,
             if j.status in ("queued", "running"):
                 active.append(job_labels.get(j.kind, j.kind))
         for t in tq.snapshot():
-            if t.status == "running":
+            if t.status in ("preparing", "waiting", "queued", "running"):
                 active.append(f"极简模式任务「{t.name or t.media_filename}」")
         unique = list(dict.fromkeys(active))
         return {"busy": bool(unique), "count": len(active), "tasks": unique}
+
+    from .runtime_api import register
+    runtime_manager = register(app, desktop_busy)
 
     @app.post("/api/desktop/shutdown")
     def desktop_shutdown(request: Request):

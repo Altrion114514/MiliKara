@@ -371,6 +371,7 @@ def report(task: Optional[dict] = None, job: Optional[dict] = None) -> str:
         f"系统：{platform.platform()} · {platform.machine()}",
         f"Python：{platform.python_version()} · {sys.executable}",
         f"torch：{_safe_torch_summary()}",
+        *([f"当前环境：{os.environ['MILIKARA_PACKAGE']}（任务设备以推理回执为准）"] if os.getenv("MILIKARA_PACKAGE") else []),
         f"ffmpeg：{_ffmpeg()}",
         f"视频编码：{_encoder()}",
         "详细作业：仅运行期内存保留（完成后约 1 小时内可查，服务重启不恢复历史）",

@@ -1,0 +1,184 @@
+"""Local desktop capability. No URLs, filenames, shell arguments or paths accepted from JS."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+import secrets
+import shutil
+import sys
+import threading
+from pathlib import Path
+from typing import Literal
+
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
+from starlette.background import BackgroundTask
+
+from .. import __version__
+from ..runtime_a import Manager
+from ..runtime_pack import Rejected, required
+
+
+class Action(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    op: Literal["import", "download", "test", "activate", "remove", "cancel", "clear"]
+    runtime: str
+    card: int = 0
+    mirror: int = 0
+    operation: str = ""
+
+
+def adapters():
+    import ctypes
+    from ctypes import wintypes as w
+    class Display(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD), ("name", w.WCHAR*32), ("label", w.WCHAR*128),
+                    ("flags", w.DWORD), ("id", w.WCHAR*128), ("key", w.WCHAR*128)]
+    found = []
+    d = Display()
+    d.cb = ctypes.sizeof(d)
+    for i in range(64):
+        if not ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
+            break
+        if d.label and d.label not in found:
+            found.append(d.label)
+    return found
+
+
+def register(app, busy):
+    env = os.environ
+    if not (sys.platform == "win32" and app.state.desktop and env.get("MILIKARA_INSTALL_MODE") == "installed"
+            and all(env.get(k) for k in ("MILIKARA_RUNTIME_ROOT", "MILIKARA_BOOT", "MILIKARA_SESSION",
+                                         "MILIKARA_DESKTOP_TOKEN", "MILIKARA_PACKAGE", "MILIKARA_CAPABILITY"))):
+        return False
+    manager = Manager(Path(env["MILIKARA_RUNTIME_ROOT"]))
+    current = env["MILIKARA_PACKAGE"]
+    session = env.pop("MILIKARA_SESSION")
+    capability = env.pop("MILIKARA_CAPABILITY")
+    boot = env.pop("MILIKARA_BOOT")
+    expected = manager.root if current == "cpu" else manager.folder_for(current)
+    if Path(sys.executable).resolve() != expected / "python/python.exe":
+        raise RuntimeError("运行时身份不一致")
+    devices = adapters()
+    operation = {}
+    cancel = threading.Event()
+    guard = asyncio.Lock()
+    changing = 0
+    restarting = False
+
+    def auth(request):
+        host = request.headers.get("host")
+        if (not request.client or request.client.host != "127.0.0.1"
+                or host != f"127.0.0.1:{request.scope['server'][1]}"
+                or request.headers.get("origin") != "http://" + host
+                or not hmac.compare_digest(request.headers.get("x-runtime-key", "").encode(), capability.encode())):
+            raise HTTPException(403, "请从当前桌面窗口操作")
+
+    @app.middleware("http")
+    async def gate(request, call_next):
+        nonlocal changing
+        path = request.url.path
+        if request.method in ("GET", "HEAD", "OPTIONS") or path == "/api/desktop/runtime":
+            return await call_next(request)
+        if path.rstrip("/") in ("/api/desktop/update", "/api/desktop/rollback"):
+            return JSONResponse({"detail": "此基座绑定应用与加速包，请使用匹配的完整安装包更新。"}, 409)
+        async with guard:
+            if restarting or (path == "/api/desktop/restart" and operation.get("running")):
+                return JSONResponse({"detail": "正在切换运行环境"}, 409)
+            changing += 1
+        try:
+            return await call_next(request)
+        finally:
+            async with guard:
+                changing -= 1
+
+    @app.get("/api/desktop/identity")
+    def identity():
+        return dict(boot=boot, pid=os.getpid(), runtime_id=current, version=__version__,
+                    python=sys.executable, instance=manager.instance)
+
+    def progress(phase, received, total):
+        operation.update(phase=phase, received=received, total=total)
+
+    def check():
+        if cancel.is_set():
+            raise InterruptedError()
+
+    def work(a):
+        rid = a.runtime
+        try:
+            if a.op in ("import", "download"):
+                local = None
+                if a.op == "import":
+                    from .dialogs import pick_directory
+                    folder = pick_directory("选择包含清单和全部分卷的文件夹", strict=True)
+                    if not folder:
+                        raise InterruptedError()
+                    local = Path(folder) / (rid + ".json")
+                check()
+                manager.install(rid, a.card, local, a.mirror, check, progress)
+            elif a.op == "test":
+                manager.test(rid, a.card, check)
+            elif a.op == "remove":
+                manager.remove(rid)
+            elif a.op == "clear":
+                manager.clear(rid)
+            operation.update(phase="已完成", code="ok")
+        except InterruptedError:
+            operation.update(phase="已取消", code="cancelled")
+        except Exception as exc:
+            operation.update(phase="失败", code="invalid" if isinstance(exc, Rejected) else "io",
+                             error=str(exc) if isinstance(exc, Rejected) else
+                             "请检查可用空间、文件权限和分卷是否完整，然后重试。")
+        finally:
+            operation.update(running=False)
+
+    @app.post("/api/desktop/runtime")
+    async def runtime(request: Request, action: Action | None = None):
+        nonlocal restarting
+        auth(request)
+        async with guard:
+            s = manager.state()
+            if action is None:
+                packs = []
+                for rid, m in manager.packs.items():
+                    test = manager.checked(rid, s["card"])
+                    packs.append(dict(id=rid, vendor=m["vendor"], size=m["bytes"], space=required(m, True),
+                                      offline_space=required(m, False), sources=m["sources"], driver=m["driver"],
+                                      installed=manager.folder_for(rid).exists(), torch=m["torch"],
+                                      detected=test["device"] if test else ""))
+                return dict(current=current, previous=s.get("previous"), pending=s.get("pending"),
+                            failed=s.get("failed"), error=s.get("error"), devices=devices, card=s["card"],
+                            overlay=manager.overlay, free=shutil.disk_usage(manager.folder).free,
+                            packs=packs, operation=operation.copy())
+            a = action
+            if a.op == "cancel":
+                if (operation.get("running") and operation.get("id") == a.operation
+                        and operation.get("runtime") == a.runtime and operation["cancellable"]):
+                    cancel.set()
+                    return {"ok": True}
+                raise HTTPException(409, "操作已结束或无法取消")
+            if (a.runtime not in manager.packs and (a.runtime, a.op) != ("cpu", "activate")
+                    or not 0 <= a.card <= 63):
+                raise HTTPException(400, "未知加速包或显卡")
+            active = busy(request)["tasks"]
+            if changing or restarting or operation.get("running") or active:
+                raise HTTPException(409, "请等待当前操作结束：" + "、".join(active or ["运行环境或项目正在使用中"]))
+            if a.op == "activate":
+                if not callable(app.state.request_exit):
+                    raise HTTPException(409, "当前宿主不能重启")
+                try:
+                    manager.activate(a.runtime, a.card, session)
+                except Rejected as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                restarting = True
+                return JSONResponse({"ok": True}, background=BackgroundTask(app.state.request_exit, 42))
+            cancel.clear()
+            operation.clear()
+            operation.update(id=secrets.token_hex(12), runtime=a.runtime, running=True,
+                             cancellable=a.op in ("test", "import", "download"), phase="准备", received=0, total=0)
+            threading.Thread(target=work, args=(a,), daemon=True).start()
+            return operation.copy()
+    return True
