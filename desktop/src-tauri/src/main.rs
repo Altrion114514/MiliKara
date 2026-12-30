@@ -34,7 +34,7 @@ struct BackendState {
     capability: Mutex<Option<String>>,
     child_pid: Mutex<Option<u32>>,
     #[cfg(windows)]
-    job_handle: usize,
+    job_handle: Mutex<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -111,7 +111,7 @@ fn main() {
         capability: Mutex::new(None),
         child_pid: Mutex::new(None),
         #[cfg(windows)]
-        job_handle: create_kill_on_close_job(),
+        job_handle: Mutex::new(0),
     });
 
     let setup_state = Arc::clone(&state);
@@ -140,7 +140,12 @@ fn main() {
                 .initialization_script(INIT_EXTERNAL_LINKS_JS)
                 .on_page_load(move |win, payload| {
                     let port = page_state.port.load(Ordering::SeqCst);
-                    if port != 0 && payload.url().as_str() == format!("http://127.0.0.1:{port}/") {
+                    let u = payload.url();
+                    if port != 0
+                        && u.scheme() == "http"
+                        && u.host_str() == Some("127.0.0.1")
+                        && u.port() == Some(port)
+                    {
                         if let Some(key) = page_state.capability.lock().unwrap().as_ref() {
                             let _ = win.eval(&format!(
                                 "if(location.origin==='http://127.0.0.1:{port}') window.__mkRuntime='{key}'"
@@ -236,22 +241,54 @@ fn supervise_backend(
     }
 }
 
+fn ready_timeout() -> Duration {
+    if let Ok(raw) = env::var("MILIKARA_READY_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return Duration::from_secs(secs.clamp(3, 600));
+        }
+    }
+    Duration::from_secs(120)
+}
+
 fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), String> {
     let mut broker = None;
     let mut attempted = false;
+    let home = kara_align_home();
     while !state.shutting_down.load(Ordering::SeqCst) {
         let mut rt = locate_runtime()?;
         if broker.is_none() && runtime::managed(&rt) {
             broker = Some(runtime::Broker::open(&rt, env::args().any(|a| a == "--force-cpu"))?);
         }
         let selection = broker.as_mut().map(|b| b.select()).transpose()?;
-        if let Some(s) = &selection { rt.python = s.python.clone(); }
+        if let Some(s) = &selection {
+            if let Err(err) = s.validate_path(&rt, &home) {
+                if s.recoverable(attempted) {
+                    attempted = true;
+                    broker.as_mut().unwrap().send("fail")?;
+                    continue;
+                }
+                return Err(err);
+            }
+            rt.python = s.python.clone();
+        }
         let port = pick_free_port(8765, 8799)?;
         let log_tail = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
+        #[cfg(windows)]
+        let current_job = {
+            let h = create_kill_on_close_job();
+            *state.job_handle.lock().unwrap() = h;
+            h
+        };
         let result = spawn_python(&rt, port, &state.token, Arc::clone(&log_tail), selection.as_ref());
         let mut child = match result {
             Ok(c) => c,
             Err(err) => {
+                #[cfg(windows)]
+                {
+                    let h = *state.job_handle.lock().unwrap();
+                    *state.job_handle.lock().unwrap() = 0;
+                    close_job(h);
+                }
                 if selection.as_ref().is_some_and(|s| s.recoverable(attempted)) {
                     attempted = true;
                     broker.as_mut().unwrap().send("fail")?;
@@ -262,13 +299,21 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
         };
         let pid = child.id();
         #[cfg(windows)]
-        if !assign_child_to_job(state.job_handle, &child) && selection.is_some() {
+        if !assign_child_to_job(current_job, &child) && selection.is_some() {
             let _ = child.kill();
             let _ = child.wait();
+            *state.job_handle.lock().unwrap() = 0;
+            close_job(current_job);
             return Err("无法监管进程树，已停止启动。请检查系统权限。".into());
         }
         *state.child_pid.lock().unwrap() = Some(pid);
-        let ready = wait_until_ready(&mut child, port, Duration::from_secs(120), selection.as_ref());
+        let ready = wait_until_ready(
+            &mut child,
+            port,
+            ready_timeout(),
+            selection.as_ref(),
+            Some(&state.token),
+        );
         if !ready || state.shutting_down.load(Ordering::SeqCst) {
             *state.child_pid.lock().unwrap() = None;
             drain_backend(state, &mut child)?;
@@ -278,7 +323,7 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
                 broker.as_mut().unwrap().send("fail")?;
                 continue;
             }
-            return Err(format!("启动超时、进程提前退出或身份不符。请检查安装。\\n{}", collect_logs(&log_tail)));
+            return Err(format!("启动超时、进程提前退出或身份不符。请检查安装。\n{}", collect_logs(&log_tail)));
         }
         if let Some(b) = broker.as_mut() {
             if let Err(e) = b.commit() {
@@ -293,10 +338,17 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
         state.port.store(0, Ordering::SeqCst);
         *state.capability.lock().unwrap() = None;
         *state.child_pid.lock().unwrap() = None;
-        if state.shutting_down.load(Ordering::SeqCst) { break; }
-        if status.map_err(|e|e.to_string())?.code() != Some(RESTART_EXIT_CODE) { break; }
-        if let Some(b) = broker.as_mut() {
+        if state.shutting_down.load(Ordering::SeqCst) {
             drain_backend(state, &mut child)?;
+            break;
+        }
+        let code = status.map_err(|e| e.to_string())?.code();
+        if code != Some(RESTART_EXIT_CODE) {
+            let _ = drain_backend(state, &mut child);
+            break;
+        }
+        drain_backend(state, &mut child)?;
+        if let Some(b) = broker.as_mut() {
             // The old WebUI would otherwise show an alarming disconnect banner while hashing.
             let _ = win.eval(r#"{
                 const wait = document.createElement('div');
@@ -313,27 +365,58 @@ fn supervise(win: &tauri::WebviewWindow, state: &BackendState) -> Result<(), Str
     Ok(())
 }
 
-fn drain_backend(_state: &BackendState, child: &mut Child) -> Result<(),String> {
+fn drain_backend(state: &BackendState, child: &mut Child) -> Result<(), String> {
     #[cfg(windows)]
-    if _state.job_handle != 0 {
-        unsafe {
-            let job = _state.job_handle as *mut _;
-            win_job::TerminateJobObject(job, 1);
-            for _ in 0..100 {
-                // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses
-                let mut accounting = [0u32;12];
-                if win_job::QueryInformationJobObject(job,1,accounting.as_mut_ptr() as *mut _,48,
-                    std::ptr::null_mut()) != 0 && accounting[10] == 0
-                    && matches!(child.try_wait(),Ok(Some(_))) {
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+    {
+        let h = {
+            let mut g = state.job_handle.lock().unwrap();
+            let v = *g;
+            *g = 0;
+            v
+        };
+        if h != 0 {
+            let res = drain_job_and_child(h, child);
+            close_job(h);
+            return res;
         }
-        return Err("无法确认旧进程树已退出，请关闭 MiliKara 后再试。".into());
     }
     kill_process_tree(child.id());
-    child.wait().map(|_|()).map_err(|e|e.to_string())
+    child.wait().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn drain_job_and_child(job_handle: usize, child: &mut Child) -> Result<(), String> {
+    unsafe {
+        let job = job_handle as *mut _;
+        win_job::TerminateJobObject(job, 1);
+        for _ in 0..100 {
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses
+            let mut accounting = [0u32; 12];
+            if win_job::QueryInformationJobObject(
+                job,
+                1,
+                accounting.as_mut_ptr() as *mut _,
+                48,
+                std::ptr::null_mut(),
+            ) != 0
+                && accounting[10] == 0
+                && matches!(child.try_wait(), Ok(Some(_)))
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Err("无法确认旧进程树已退出，请关闭 MiliKara 后再试。".into())
+}
+
+#[cfg(windows)]
+fn close_job(job_handle: usize) {
+    if job_handle != 0 {
+        unsafe {
+            let _ = win_job::CloseHandle(job_handle as *mut _);
+        }
+    }
 }
 
 fn show_splash_error(win: &tauri::WebviewWindow, title: &str, detail: &str) {
@@ -624,16 +707,19 @@ fn spawn_python(
     if rt.install_mode == "installed" {
         let bundled_models = rt.root.join("models");
         cmd.env("KARA_ALIGN_BUNDLED_MODELS", &bundled_models);
-        let safe_home = if paths_overlap(&home, &bundled_models) {
+        let safe_home = if paths_overlap(&home, &rt.root) || paths_overlap(&home, &bundled_models) {
             let fallback_user = user_home_dir().join(".kara_align");
-            let chosen = if paths_overlap(&fallback_user, &bundled_models) {
+            let chosen = if paths_overlap(&fallback_user, &rt.root)
+                || paths_overlap(&fallback_user, &bundled_models)
+            {
                 env::temp_dir().join("milikara-home")
             } else {
                 fallback_user
             };
             eprintln!(
-                "[MiliKara] Warning: KARA_ALIGN_HOME {} overlaps bundled models {}; redirecting to {}.",
+                "[MiliKara] Warning: KARA_ALIGN_HOME {} overlaps app root {} or bundled models {}; redirecting to {}.",
                 home.display(),
+                rt.root.display(),
                 bundled_models.display(),
                 chosen.display()
             );
@@ -642,6 +728,28 @@ fn spawn_python(
         } else {
             home.clone()
         };
+        let gpu_runtime_dir = safe_home.join("gpu-runtime");
+        let pycache_dir = safe_home.join("cache").join("pycache");
+        let numba_dir = safe_home.join("cache").join("numba");
+        let bad_pycache = env::var_os("PYTHONPYCACHEPREFIX")
+            .map(PathBuf::from)
+            .map(|p| p.as_os_str().is_empty() || paths_overlap(&p, &rt.root) || paths_overlap(&p, &gpu_runtime_dir))
+            .unwrap_or(true);
+        if bad_pycache {
+            let _ = fs::create_dir_all(&pycache_dir);
+            cmd.env("PYTHONPYCACHEPREFIX", &pycache_dir);
+        }
+        let bad_numba = env::var_os("NUMBA_CACHE_DIR")
+            .map(PathBuf::from)
+            .map(|p| p.as_os_str().is_empty() || paths_overlap(&p, &rt.root) || paths_overlap(&p, &gpu_runtime_dir))
+            .unwrap_or(true);
+        if bad_numba {
+            let _ = fs::create_dir_all(&numba_dir);
+            cmd.env("NUMBA_CACHE_DIR", &numba_dir);
+        }
+        if selection.is_some() {
+            cmd.env("PYTHONSAFEPATH", "1");
+        }
         let models_override = env::var_os("KARA_ALIGN_MODELS").map(PathBuf::from);
         match models_override {
             Some(ref m) if !m.as_os_str().is_empty() && !paths_overlap(m, &bundled_models) => {}
@@ -720,14 +828,21 @@ fn pick_free_port(first: u16, last: u16) -> Result<u16, String> {
     Err(format!("本地端口 {first}–{last} 均被占用，请关闭占用端口的程序后重试。"))
 }
 
-fn wait_until_ready(child: &mut Child, port: u16, timeout: Duration, selection: Option<&runtime::Selection>) -> bool {
+fn wait_until_ready(
+    child: &mut Child,
+    port: u16,
+    timeout: Duration,
+    selection: Option<&runtime::Selection>,
+    token: Option<&str>,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return false;
         }
         let path = if selection.is_some() { "/api/desktop/identity" } else { "/api/info" };
-        if let Some((status, body)) = http_local_request(port, "GET", path, None, Duration::from_secs(5)) {
+        let hdr_tok = if selection.is_some() { token } else { None };
+        if let Some((status, body)) = http_local_request(port, "GET", path, hdr_tok, Duration::from_secs(5)) {
             if status == 200 && selection.map_or(true, |s| s.matches(child.id(), &body))
                 && matches!(child.try_wait(), Ok(None)) {
                 return true;
@@ -793,6 +908,15 @@ fn stop_backend(state: &BackendState) {
     let pid_opt = *state.child_pid.lock().unwrap();
     if let Some(pid) = pid_opt {
         thread::sleep(Duration::from_millis(400));
+        #[cfg(windows)]
+        {
+            let h = *state.job_handle.lock().unwrap();
+            if h != 0 {
+                unsafe {
+                    win_job::TerminateJobObject(h as *mut _, 1);
+                }
+            }
+        }
         kill_process_tree(pid);
     }
 }
