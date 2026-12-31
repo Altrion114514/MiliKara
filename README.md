@@ -55,9 +55,24 @@
 
 ## 安装
 
-### [R12 桌面预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)
+### [R13 桌面预发布版（Windows 按需加速方案 A · 候选 `a2-p4`）](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r13)
 
-**按系统和显卡选择一行，下载该行的全部文件。** 安装包自带 Python、FFmpeg、默认人声分离和歌词对齐模型，第一次制作也能离线运行。R12 没有单独的 Windows CPU 版或 `.7z` 便携包。
+**Windows 用户先下载「CPU 基础安装包」即可离线使用**（内置默认人声分离与对齐模型，2.23 GiB）。需要 GPU 加速时，再按显卡下载对应加速包并在「设置 → 运行环境」中选择**离线导入**（本版清单下载源尚未部署到公网，暂不支持在线直连下载）。**Apple Silicon macOS 27.2+ 用户请继续使用下方 R12。**
+
+| 平台 / 用途 | 下载文件 | 体积 |
+| --- | --- | ---: |
+| Windows x64 · CPU 基础安装包（必下） | [EXE](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/MiliKara-v1.3.0-a2-p4-windows-x64-cpu-setup.exe) · [BIN 1](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/MiliKara-v1.3.0-a2-p4-windows-x64-cpu-setup-1.bin) · [BIN 2](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/MiliKara-v1.3.0-a2-p4-windows-x64-cpu-setup-2.bin) · [校验清单](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/MiliKara-v1.3.0-a2-p4-windows-x64-cpu-setup.sha256.txt) | 2.23 GiB |
+| Windows x64 · NVIDIA CUDA 加速包（可选 · 离线导入） | [manifest](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cuda-a2-p4.json) · [zip.001](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cuda-a2-p4.zip.001) · [zip.002](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cuda-a2-p4.zip.002) · [lock](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cuda-a2-p4.lock.json) · [files](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cuda-a2-p4.files.json) | 2.91 GiB |
+| Windows x64 · AMD ROCm 加速包（可选 · 离线导入 · 完整 11 架构） | [manifest](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.json) · [zip.001](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.zip.001) · [zip.002](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.zip.002) · [zip.003](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.zip.003) · [lock](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.lock.json) · [files](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/rocm-a2-p4.files.json) | 4.59 GiB |
+| 发布索引与完整校验 | [candidate.json](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/candidate.json) · [SHA256SUMS.txt](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/SHA256SUMS.txt) · [cpu.lock](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cpu-a2-p4.lock.json) · [cpu.files](https://github.com/Altrion114514/MiliKara/releases/download/preview-r13/cpu-a2-p4.files.json) | — |
+
+**安装与离线导入 GPU 加速包（Windows x64）**：将 CPU 基础包的 `.exe`、两个 `.bin` 和校验清单放在同一空目录，校验 SHA-256 后双击运行 `.exe` 安装（无需合并分卷）。如需显卡加速，将对应加速包行的全部文件（清单 `.json`、全部分卷 `.zip.00*`、`.lock.json`、`.files.json`）放在同一目录，打开 MiliKara 进入「设置 → 运行环境」选择**离线导入**，待目标显卡预检通过后保存并重启即可启用；不需要时可切回 CPU 并一键卸载回收空间。若遇到异常启动状态，可关闭程序后执行 `MiliKara.exe --force-cpu` 强制以内置 CPU 启动。
+
+> R13 为预发布候选 `a2-p4`，两项低概率文件锁已知边界已记录在发布说明中并将在下一轮修复。Windows 安装包无商业代码签名，缺少 WebView2 时安装程序会尝试联网补装。
+
+### [R12 桌面预发布版（Apple Silicon Mac / Windows 一体安装包）](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)
+
+**Apple Silicon macOS 27.2+ 用户请继续使用 R12**（本轮 Mac 端已完成源码回归验证，未另留存成品安装包）。Windows 用户如需传统单包一体安装也可继续选用 R12。**按系统和显卡选择一行，下载该行的全部文件。** 安装包自带 Python、FFmpeg、默认人声分离和歌词对齐模型，第一次制作也能离线运行。R12 没有单独的 Windows CPU 版或 `.7z` 便携包。
 
 | 平台 | 下载文件 | 体积 |
 | --- | --- | ---: |
@@ -97,7 +112,7 @@ grep -F '  MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip' MiliKara-v1.3.0-r12-a6a6
 > Windows 安装包未使用商业代码签名，Mac 应用采用 ad-hoc 签名。首次打开时系统可能提示安全警告，请先核对下载来源和校验值，参阅随包说明。
 
 <details>
-<summary>旧版便携包的安装与更新（不适用于 R12）</summary>
+<summary>旧版便携包的安装与更新（不适用于 R12 / R13）</summary>
 
 以下说明仅适用于提供这些文件的历史版本。请以对应版本的发布说明为准。
 
@@ -155,7 +170,7 @@ uv run --no-sync milikara serve
 
 ## 改动摘要
 
-**Windows 和 Mac 都有独立桌面版了。** 安装桌面版后，双击图标就能离线分离人声、对齐歌词，无需另开浏览器或安装 Python。还修复了取消分离后重试失败、显卡出错时误提示重新下载模型等问题。
+**Windows 和 Mac 都有独立桌面版了。** Windows 现已提供轻量 CPU 基础安装包与按需离线导入/卸载的 CUDA/ROCm GPU 加速包（[R13 预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r13)）；Apple Silicon Mac 请使用 [R12 预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)。双击图标就能离线分离人声、对齐歌词，无需另开浏览器或安装 Python。
 
 相比原版，本分支新增了以下实用功能（全部在网页界面点选即可，无需敲命令）：
 
@@ -167,6 +182,13 @@ uv run --no-sync milikara serve
 
 <details>
 <summary>展开查看各批次更新记录与界面截图</summary>
+
+### Akira's PR 第04批改动（2026-12-31）
+
+- **Windows 按需 GPU 加速方案 A（[R13 预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r13)）**　基础安装包拆分为 `2.23 GiB` 的 CPU 基础包（内置默认分离与对齐模型，开箱离线可用），可按需**离线导入** NVIDIA CUDA（`2.91 GiB`，解压 `5,212,329,823` B）或 AMD ROCm 完整 11 架构（`4.59 GiB`，解压 `10,259,786,097` B）独立 GPU 运行环境。支持真卡运算预检、热切换及切回 CPU 后一键卸载精确回收磁盘空间（本版公网在线下载源尚未部署）。
+- **托管监督与 CPU 救援加固**　退出码 `42` 重启前重选并核验解释器身份；GPU 启动失败限次自动恢复内置 CPU；新增 `--force-cpu` 强制隔离救援与独立 `runtime_mode: "managed"` 标识（缺失 `runtimes.json` 时也不会退回旧模式或误加载覆盖层）；统一支持 Windows 长路径并将缓存重定向至用户目录，保持运行环境与安装目录零污染。
+- **macOS 回归修复**　修复同进程连续取消整曲分离与局部二次分离预览时，僵尸进程 `killpg` 偶发 `EPERM` 导致清理状态异常的问题，并补齐 Rust 宿主非 Windows 条件编译隔离。
+- **合并上游第 08 批改动**　同步 Nagimagi 第 08 批更新（源码运行找不到 `ffmpeg` 时自动下载静态构建，工具箱下载与视频导出默认位置统一为 MiliKara 文件夹下的 `Source` / `Video`）。
 
 ### Akira's PR 第03批改动（2026-12-28）
 

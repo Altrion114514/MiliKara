@@ -1,6 +1,6 @@
 # Windows x64 独立运行环境（A2）
 
-本轮为本地预检（当前最新开发预检候选 `a2-p4-dev-nv-preflight`）。给 AMD 的输入是同一源码和同一 wheel。仅有 CUDA 清单时不能作为跨机候选。保留 R12 安装和历史标签。工作流手动选 runtime-a 只生成构建输入，旧发布流程会写远端，勿用于本轮。
+候选 `a2-p4`（代码基线 `72997e3b`）已完成正式双清单封板并发布为预发布版 `preview-r13`（含用户例外放行的两项低概率文件锁已知边界，将在下一轮修复；公网在线下载源尚未部署，当前 GPU 加速包请下载后离线导入）。历史 R12 安装与标签保持不变。旧发布工作流会写远端或覆盖预览标签，勿直接用于 `preview-r13`。
 
 - 宿主、CLI 与推理子进程统一设置 `PYTHONDONTWRITEBYTECODE=1`、`PYTHONSAFEPATH=1`，并将 `PYTHONPYCACHEPREFIX` 与 `NUMBA_CACHE_DIR` 重定向到用户目录 `cache/pycache` 与 `cache/numba`，避免向安装目录或已校验的 GPU 运行时树写入 `.pyc` / `.nbc` / `.nbi` 缓存。
 - Windows 文件操作支持超过 260 字符的长路径，清理仅针对带归属记录的目录且拒绝跟随重解析点/目录联接；损坏 `.owner` 保留目录并记告警，不阻断 CPU 救援。
