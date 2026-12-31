@@ -67,7 +67,7 @@ impl Selection {
 }
 
 pub(super) fn managed(rt: &RuntimeLayout) -> bool {
-    cfg!(windows) && rt.install_mode == "installed" && rt.root.join("runtimes.json").is_file()
+    cfg!(windows) && rt.install_mode == "installed" && is_plan_a_install(&rt.root)
 }
 
 fn base(rt: &RuntimeLayout) -> Command {
@@ -194,24 +194,29 @@ impl Broker {
         }
     }
 
-    fn terminate_bounded(&mut self, grace: Duration) {
+    fn terminate_bounded(&mut self, grace: Duration) -> bool {
         self.child.stdin.take();
         if self.wait_bounded(grace).is_some() {
-            return;
+            return true;
         }
         let pid = self.child.id();
-        kill_process_tree(pid);
+        let killed = kill_process_tree(pid);
         let _ = self.child.kill();
-        let _ = self.wait_bounded(Duration::from_secs(2));
+        let reaped = self.wait_bounded(Duration::from_secs(2)).is_some();
+        if !reaped {
+            eprintln!("[MiliKara-Supervisor] warning=broker_terminate_unconfirmed pid={pid} taskkill_ok={killed}");
+        }
+        reaped
     }
 
     fn line_with_timeout(&mut self, timeout: Duration, stage: &str) -> Result<String, String> {
         match self.rx.recv_timeout(timeout) {
             Ok(Ok(line)) => Ok(line),
             Ok(Err(err)) => {
-                self.terminate_bounded(Duration::from_secs(3));
+                let reaped = self.terminate_bounded(Duration::from_secs(3));
                 let msg = collect_logs(&self.stderr_tail);
-                Err(format!("读取内置 CPU 管理进程输出失败（{stage}）：{err}\n{msg}"))
+                let suffix = if reaped { "" } else { "（未确认旧管理进程退出）" };
+                Err(format!("读取内置 CPU 管理进程输出失败（{stage}）：{err}{suffix}\n{msg}"))
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let _ = self.wait_bounded(Duration::from_secs(3));
@@ -219,9 +224,10 @@ impl Broker {
                 Err(format!("内置 CPU 管理进程退出（{stage}）。请关闭其他实例或修复安装。\n{msg}"))
             }
             Err(RecvTimeoutError::Timeout) => {
-                self.terminate_bounded(Duration::from_secs(3));
+                let reaped = self.terminate_bounded(Duration::from_secs(3));
                 let msg = collect_logs(&self.stderr_tail);
-                Err(format!("内置 CPU 管理进程在 {stage} 阶段超时（{} 秒）。请检查磁盘占用或关闭其他实例后重试。\n{msg}", timeout.as_secs()))
+                let suffix = if reaped { "" } else { "（未确认旧管理进程退出）" };
+                Err(format!("内置 CPU 管理进程在 {stage} 阶段超时（{} 秒）{suffix}。请检查磁盘占用或关闭其他实例后重试。\n{msg}", timeout.as_secs()))
             }
         }
     }
@@ -466,5 +472,25 @@ mod tests {
         assert!(res.is_none());
         assert!(started.elapsed() < Duration::from_millis(1500));
         let _ = server.join();
+    }
+
+    #[test]
+    fn managed_detects_plan_a_even_when_runtimes_json_missing() {
+        let tmp = env::temp_dir().join(format!("mk-plan-a-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_plan_a_install(&tmp));
+
+        fs::write(tmp.join("install-mode.json"), r#"{"install_mode":"installed","variant":"cpu"}"#).unwrap();
+        assert!(!is_plan_a_install(&tmp));
+
+        fs::write(tmp.join("install-mode.json"), r#"{"install_mode":"installed","variant":"cpu","runtime_mode":"managed"}"#).unwrap();
+        assert!(is_plan_a_install(&tmp));
+
+        fs::remove_file(tmp.join("install-mode.json")).unwrap();
+        fs::write(tmp.join("version.json"), r#"{"version":"1.3.0","runtime_mode":"managed"}"#).unwrap();
+        assert!(is_plan_a_install(&tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

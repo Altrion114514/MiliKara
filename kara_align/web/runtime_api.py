@@ -188,17 +188,23 @@ def register(app, busy):
                     packs.append(dict(id=rid, vendor=m["vendor"], size=m["bytes"], space=required(m, True),
                                       offline_space=required(m, False), sources=m["sources"], driver=m["driver"],
                                       installed=win_io(manager.folder_for(rid)).exists(), torch=m["torch"],
-                                      detected=test["device"] if test else "", probe_card=probe_card,
+                                      detected=test.get("device", "") if isinstance(test, dict) else "", probe_card=probe_card,
                                       probe_valid=bool(test)))
                 err = s.get("error")
+                extras = []
                 if manager.manifest_errors:
-                    detail = manager._manifest_error_summary()
+                    extras.append(manager._manifest_error_summary())
+                if manager.reclaim_warnings:
+                    extras.append("；".join(manager.reclaim_warnings))
+                if extras:
+                    detail = "；".join(extras)
                     err = f"{err}；{detail}" if err else detail
                 return dict(current=current, previous=s.get("previous"), pending=s.get("pending"),
                             failed=s.get("failed"), error=err, devices=devices, card=s["card"],
                             overlay=manager.overlay, free=shutil.disk_usage(win_io(manager.folder)).free,
                             packs=packs, obsolete=manager.obsolete_packs(),
-                            manifest_errors=dict(manager.manifest_errors), operation=_op_snapshot())
+                            manifest_errors=dict(manager.manifest_errors),
+                            reclaim_warnings=list(manager.reclaim_warnings), operation=_op_snapshot())
             a = action
             snap = _op_snapshot()
             if a.op == "cancel":

@@ -116,7 +116,10 @@ def installed(sample,monkeypatch):
     rid=m["runtime_id"]
     monkeypatch.setattr(manager, "test", nothing)
     manager.install(rid,0,manifest,0,nothing,nothing)
-    save(manager.folder/(rid+".probe"),dict(sha256=m["sha256"],card=0,probe={"matrix":3680}))
+    save(manager.folder/(rid+".probe"),dict(
+        sha256=m["sha256"],card=0,status="ok",
+        probe={"device":"Fake GPU","vendor":m["vendor"],"matrix":3680,"nms":True},
+    ))
     return manager,rid
 
 
@@ -600,7 +603,9 @@ def test_failed_cancelled_and_quarantined_reprobe_invalidates_old_probe(sample, 
 
     # Restore valid probe, then cancel during re-probe
     m = mgr.packs[rid]
-    save(mgr.folder / (rid + ".probe"), dict(card=0, sha256=m["sha256"], probe={"matrix": 3680}, status="ok"))
+    valid_probe = dict(card=0, sha256=m["sha256"], status="ok",
+                       probe={"device": "Fake GPU", "vendor": m["vendor"], "matrix": 3680, "nms": True})
+    save(mgr.folder / (rid + ".probe"), valid_probe)
     def cancel_preflight(*args, **kwargs):
         raise InterruptedError()
 
@@ -613,7 +618,7 @@ def test_failed_cancelled_and_quarantined_reprobe_invalidates_old_probe(sample, 
 
     # Quarantine via fail(): even if a stale pre-quarantine .probe is restored, it is rejected
     mgr.fail(rid, "simulated startup crash")
-    save(mgr.folder / (rid + ".probe"), dict(card=0, sha256=m["sha256"], probe={"matrix": 3680}, status="ok"))
+    save(mgr.folder / (rid + ".probe"), valid_probe)
     assert mgr.checked(rid, 0) is None
     assert mgr.last_probe(rid) == (None, None)
     with pytest.raises(Rejected, match="预检"):
@@ -624,7 +629,7 @@ def test_failed_cancelled_and_quarantined_reprobe_invalidates_old_probe(sample, 
         return dict(
             python=m["python"], torch=m["torch"], torchvision=m.get("torchvision", "demo"),
             transformers=m.get("transformers", "demo"), separator=m.get("separator", "demo"),
-            device="Fake GPU", matrix=3680,
+            device="Fake GPU", vendor=m["vendor"], matrix=3680, nms=True,
         )
 
     m.setdefault("torchvision", "demo")
@@ -659,24 +664,38 @@ def test_runtime_index_verify_installed_base_checks_dual_pins_and_wheel(tmp_path
         z.writestr(ENTRY, b"stub")
     data = archive.read_bytes()
     files = {ENTRY: [4, sha(b"stub")]}
+    files_sha = sha(encode(files))
+    save(deliv / "cuda-p3.files.json", files)
+    lock_obj = dict(build_id="p3", wheel_sha256=wheel_sha, files_sha256=files_sha)
+    save(deliv / "cuda-p3.lock.json", lock_obj)
+    save(deliv / "cpu-p3.files.json", files)
+    save(deliv / "cpu-p3.lock.json", lock_obj)
+    (deliv / "cuda-p3.zip.001").write_bytes(data)
+
     m_cuda = dict(
         schema=SCHEMA, build_id="p3", runtime_id="cuda-p3", vendor="cuda", platform="win-amd64",
         abi="cp312", app=__version__, python="3.12.9", torch="demo", driver="570", architectures=["sm89"],
-        wheel_sha256=wheel_sha, lock_sha256="b" * 64,
+        wheel_sha256=wheel_sha, lock_sha256=digest(deliv / "cuda-p3.lock.json"),
         parts=[dict(name="cuda-p3.zip.001", bytes=len(data), index=1, sha256=sha(data))],
-        files=files, entry=ENTRY, sources=[], files_sha256=sha(encode(files)),
+        files=files, entry=ENTRY, sources=[], files_sha256=files_sha,
         bytes=len(data), sha256=sha(data), unpacked=4,
     )
     save(deliv / "cuda-p3.json", m_cuda)
     shutil.copy(deliv / "cuda-p3.json", inst / "cuda-p3.json")
-    save(inst / "install-mode.json", {"install_mode": "installed", "variant": "cpu"})
-    save(inst / "version.json", {"version": __version__, "platform": "windows", "variant": "cpu"})
+    save(inst / "install-mode.json", {"install_mode": "installed", "variant": "cpu", "runtime_mode": "managed"})
+    save(inst / "version.json", {"version": __version__, "platform": "windows", "variant": "cpu", "runtime_mode": "managed"})
     save(inst / "runtimes.json", {"build_id": "p3", "wheel_sha256": wheel_sha,
                                   "pins": {"cuda-p3": digest(deliv / "cuda-p3.json")}})
 
     # Preflight accepts single cuda pin
     info = verify_installed_base(inst, deliv, preflight=True)
     assert info["vendors"] == ["cuda"]
+    # Stray pack file in delivery directory is rejected
+    stray = deliv / "cuda-old.zip.001"
+    stray.write_bytes(b"stray")
+    with pytest.raises(Rejected, match="混杂"):
+        verify_installed_base(inst, deliv, preflight=True)
+    stray.unlink()
     # Formal rejects single pin
     with pytest.raises(Rejected, match="both cuda and rocm"):
         verify_installed_base(inst, deliv, preflight=False)
@@ -684,6 +703,79 @@ def test_runtime_index_verify_installed_base_checks_dual_pins_and_wheel(tmp_path
     target.write_bytes(b"__version__ = '0.0.0'\n")
     with pytest.raises(Rejected, match="wheel file mismatch"):
         verify_installed_base(inst, deliv, preflight=True)
+
+
+def test_corrupt_owner_and_unwritable_selection_never_block_force_cpu(sample, monkeypatch):
+    import kara_align.runtime_a as ra
+
+    mgr, rid = installed(sample, monkeypatch)
+    # 1. Corrupt/truncated install-*.owner JSON must not crash reclaim_stale() or broker(force=True)
+    bad_dir = mgr.folder / "install-0123456789abcdef"
+    bad_dir.mkdir()
+    (bad_dir / "keep.txt").write_text("preserve", encoding="utf-8")
+    (mgr.folder / "install-0123456789abcdef.owner").write_text("{truncated", encoding="utf-8")
+    reclaimed = mgr.reclaim_stale()
+    assert bad_dir.name not in reclaimed and (bad_dir / "keep.txt").exists()
+    assert any(bad_dir.name in w for w in mgr.reclaim_warnings)
+
+    # 2. Activate a pending GPU transaction, then make selection.json save fail with PermissionError
+    mgr.activate(rid, 0, "old-sess")
+    pending_before = mgr.file.read_text(encoding="utf-8")
+
+    orig_save = ra.save
+    def denied_save(path, data):
+        if Path(path) == mgr.file:
+            raise PermissionError("locked selection.json")
+        return orig_save(path, data)
+
+    monkeypatch.setattr(ra, "save", denied_save)
+    sel = mgr.start(session="force-sess", force=True)
+    assert sel["runtime_id"] == "cpu" and sel["forced"] is True and sel["ephemeral_cpu"] is True
+    assert sel["persisted"] is False and "写入失败" in sel["reason"]
+    # commit() on forced/ephemeral CPU must never commit the stale pending transaction
+    mgr.commit(sel, "force-sess")
+    assert mgr.file.read_text(encoding="utf-8") == pending_before
+
+
+def test_probe_invalidation_persists_revocation_and_rejects_missing_device(sample, monkeypatch):
+    import kara_align.runtime_a as ra
+
+    real_test = ra.Manager.test
+    mgr, rid = installed(sample, monkeypatch)
+    monkeypatch.setattr(mgr, "test", real_test.__get__(mgr, ra.Manager))
+    m = mgr.packs[rid]
+    probe_file = mgr.folder / (rid + ".probe")
+
+    # Missing device field in .probe is rejected cleanly without KeyError
+    save(probe_file, dict(card=0, sha256=m["sha256"], status="ok",
+                          probe={"vendor": m["vendor"], "matrix": 3680, "nms": True}))
+    assert mgr.checked(rid, 0) is None
+    assert mgr.last_probe(rid) == (None, None)
+
+    # Restore valid probe, then block both unlink and overwrite
+    save(probe_file, dict(card=0, sha256=m["sha256"], status="ok",
+                          probe={"device": "Fake GPU", "vendor": m["vendor"], "matrix": 3680, "nms": True}))
+    orig_unlink = Path.unlink
+    orig_save = ra.save
+    def block_unlink(self, *a, **kw):
+        if self.name == probe_file.name:
+            raise PermissionError("locked probe")
+        return orig_unlink(self, *a, **kw)
+    def block_probe_save(path, data):
+        if Path(path).name == probe_file.name:
+            raise PermissionError("locked probe")
+        return orig_save(path, data)
+    monkeypatch.setattr(Path, "unlink", block_unlink)
+    monkeypatch.setattr(ra, "save", block_probe_save)
+    with pytest.raises(Rejected, match="无法清除旧预检记录"):
+        mgr.test(rid, 0, nothing)
+
+    # Fresh Manager instance still rejects the stale unreadable/undeletable .probe via selection.json revocation
+    mgr2 = Manager(mgr.root, mgr.home)
+    assert mgr2.checked(rid, 0) is None
+    assert mgr2.last_probe(rid) == (None, None)
+    with pytest.raises(Rejected, match="预检"):
+        mgr2.activate(rid, 0, "after-revoke")
 
 
 def test_preflight_timeout_terminates_child(tmp_path):

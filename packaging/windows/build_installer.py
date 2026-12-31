@@ -92,12 +92,11 @@ def build_installer(
             old.unlink(missing_ok=True)
         with tempfile.TemporaryDirectory() as td:
             marker_dir = Path(td)
+            marker = {"install_mode": "installed", "version": version.lstrip("v"), "variant": variant}
+            if (app_dir / "runtimes.json").is_file():
+                marker["runtime_mode"] = "managed"
             (marker_dir / "install-mode.json").write_text(
-                json.dumps(
-                    {"install_mode": "installed", "version": version.lstrip("v"), "variant": variant},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(marker, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             cmd = [

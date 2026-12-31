@@ -126,7 +126,8 @@ def package(a):
         if not a.preflight:
             require(vendors == {"cuda", "rocm"}, "正式封装 CPU 基座必须同时固定 cuda 与 rocm 双清单（单端预检请显式传 --preflight）")
         (root / "runtimes.json").write_bytes(encode(dict(build_id=a.build, wheel_sha256=wheel, pins=pins)))
-        (root / "version.json").write_bytes(encode(dict(version=__version__, platform="windows", variant="cpu")))
+        (root / "version.json").write_bytes(encode(dict(version=__version__, platform="windows", variant="cpu",
+                                                        runtime_mode="managed")))
         (root / "使用说明.txt").write_bytes(notes_bytes("windows", installed_notes(a.build)))
         shutil.copyfile(HERE / "MiliKara.bat", root / "MiliKara.bat")
         shutil.copyfile(REPO / "LICENSE", root / "LICENSE-MiliKara.txt")

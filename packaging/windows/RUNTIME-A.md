@@ -1,13 +1,13 @@
 # Windows x64 独立运行环境（A2）
 
-本轮为本地预检（当前最新开发预检候选 `a2-p3-dev-nv-preflight`）。给 AMD 的输入是同一源码和同一 wheel。仅有 CUDA 清单时不能作为跨机候选。保留 R12 安装和历史标签。工作流手动选 runtime-a 只生成构建输入，旧发布流程会写远端，勿用于本轮。
+本轮为本地预检（当前最新开发预检候选 `a2-p4-dev-nv-preflight`）。给 AMD 的输入是同一源码和同一 wheel。仅有 CUDA 清单时不能作为跨机候选。保留 R12 安装和历史标签。工作流手动选 runtime-a 只生成构建输入，旧发布流程会写远端，勿用于本轮。
 
 - 宿主、CLI 与推理子进程统一设置 `PYTHONDONTWRITEBYTECODE=1`、`PYTHONSAFEPATH=1`，并将 `PYTHONPYCACHEPREFIX` 与 `NUMBA_CACHE_DIR` 重定向到用户目录 `cache/pycache` 与 `cache/numba`，避免向安装目录或已校验的 GPU 运行时树写入 `.pyc` / `.nbc` / `.nbi` 缓存。
-- Windows 文件操作支持超过 260 字符的长路径，清理仅针对带归属记录的目录且拒绝跟随重解析点/目录联接。
-- 异常 `selection.json`（如 `null`/`[]`/字符串）或单个/全部损坏 GPU 清单下，`--force-cpu` 与 CPU 救援保持独立可用；复检失败、取消或隔离后旧 `.probe` 持久失效。
+- Windows 文件操作支持超过 260 字符的长路径，清理仅针对带归属记录的目录且拒绝跟随重解析点/目录联接；损坏 `.owner` 保留目录并记告警，不阻断 CPU 救援。
+- 异常 `selection.json`（如 `null`/`[]`/字符串/被占用）或单个/全部/缺失 GPU 清单下，`--force-cpu` 与 CPU 救援保持独立可用；方案 A 安装通过独立 `runtime_mode: "managed"` 标识识别，缺失 `runtimes.json` 时不退回 legacy 且绝不加载毒 `app-overlay`；复检无法清除旧 `.probe` 时拒绝继续并持久化吊销记录。
 - 基座版本变更（升级/回退）后自动切回内置 CPU，并在「设置 → 运行环境」提供旧版遗留加速包的一键清理入口。
 - AMD ROCm 打包校验要求精确集合：核心包、全部 11 个目标架构的 `amd-torch-device-*` 与 `rocm-sdk-device-*` 以及 3 个家族共享包（`gfx110x`、`gfx115x`、`gfx12-0`）。
-- 正式双清单封板时 `runtime_build.py cpu`（不加 `--preflight`）强制要求同时提供 `cuda` 与 `rocm`；`runtime_index.py` 正式索引强制要求 `--verify-installed <安装副本>` 复核双 `pins`、build 与 wheel 逐字节一致。
+- 正式双清单封板时 `runtime_build.py cpu`（不加 `--preflight`）强制要求同时提供 `cuda` 与 `rocm`；`runtime_index.py` 强制逐项绑定 `pins`、锁文件、文件清单与全部分卷并拒绝混目录。
 
 ## 构建输入
 
@@ -50,7 +50,7 @@ $nv = $env:MK_NV_CACHE
 uv pip install --no-deps --target ../cputorch "torch==2.11.0+cpu" --index-url https://download.pytorch.org/whl/cpu
 & $py -B packaging/windows/stage_runtime.py cpu $nv ../base --cpu-torch ../cputorch
 & $py -B packaging/windows/stage_runtime.py cuda $nv ../nv
-& $py -B packaging/windows/runtime_build.py cuda ../nv $wheel ../out --build a2-p3 --card 0 --source https://127.0.0.1:18443/a2-p3/
+& $py -B packaging/windows/runtime_build.py cuda ../nv $wheel ../out --build a2-p4 --card 0 --source https://127.0.0.1:18443/a2-p4/
 ~~~
 
 AMD 端在 Radeon 上用原工作流的完整独立 CPython 3.12.14 缓存。没有现成的 ROCm 环境时先在全新独立 Python 中准备以下算子及项目依赖。按工作流补 VC DLL，移除开发目录后将缓存路径设为 MK_AMD_CACHE。本轮尚未实测这条 AMD 命令，需在本机记录精确解析、验证 11 个目标和共用 SDK。
@@ -62,7 +62,7 @@ $targets = 'device-gfx1030,device-gfx1100,device-gfx1101,device-gfx1102,device-g
 uvx --from pip pip --python $ap install --no-compile "torch[$targets]==2.15.0+rocm10.2.0" "torchvision==0.29.2+rocm10.2.0" --index-url https://stable.repo.amd.com/rocm/whl-next/
 uvx --from pip pip --python $ap install --no-compile ".[ml,separation]"
 & $py -B packaging/windows/stage_runtime.py rocm $amd ../amd
-& $py -B packaging/windows/runtime_build.py rocm ../amd $wheel ../out --build a2-p3 --card 0 --source https://127.0.0.1:18443/a2-p3/
+& $py -B packaging/windows/runtime_build.py rocm ../amd $wheel ../out --build a2-p4 --card 0 --source https://127.0.0.1:18443/a2-p4/
 ~~~
 
 runtime_build 自动检测 NMS、矩阵和同步，输出版本锁、逐文件摘要、ZIP 分卷及清单。每卷默认 1,900,000,000 字节。全包仅含 python/。锁摘要针对已部署文件，无法代替上游 wheel 供应链签名。已核对应用的干净构建树重复运行时可用 --prepared，输出请另建空目录。构建时可通过 `--source https://受控主机/目录/` 配置受信 HTTPS 目录（客户端拒绝重定向并要求强 ETag）。受控回环测试可配合 `packaging/windows/serve_controlled_https.py` 运行同包 `D01`。
@@ -73,11 +73,11 @@ DEV 先核对各端的产物，把两端文件放在 out，传入两个 --manife
 
 ~~~powershell
 # 预检单清单
-& $py -B packaging/windows/runtime_build.py cpu ../base $wheel ../out --build a2-p3 --preflight --host $hostExe --manifest ../out/cuda-a2-p3.json
+& $py -B packaging/windows/runtime_build.py cpu ../base $wheel ../out --build a2-p4 --preflight --host $hostExe --manifest ../out/cuda-a2-p4.json
 # 正式双清单
-& $py -B packaging/windows/runtime_build.py cpu ../base $wheel ../out --build a2-p3 --host $hostExe --manifest ../out/cuda-a2-p3.json --manifest ../out/rocm-a2-p3.json
-& $py -B packaging/windows/build_installer.py ../base ../out --variant cpu --version v1.3.0-a2-p3
-& $py -B packaging/windows/runtime_index.py ../out a2-p3-dev-nv-preflight --preflight --verify-installed ../trial-p3
+& $py -B packaging/windows/runtime_build.py cpu ../base $wheel ../out --build a2-p4 --host $hostExe --manifest ../out/cuda-a2-p4.json --manifest ../out/rocm-a2-p4.json
+& $py -B packaging/windows/build_installer.py ../base ../out --variant cpu --version v1.3.0-a2-p4
+& $py -B packaging/windows/runtime_index.py ../out a2-p4-dev-nv-preflight --preflight --verify-installed ../trial-p4
 ~~~
 
 ## 测试及救援

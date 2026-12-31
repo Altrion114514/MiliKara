@@ -8,6 +8,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,8 @@ class Manager:
         self.packs: dict[str, dict] = {}
         self.pins: dict[str, str] = {}
         self.manifest_errors: dict[str, str] = {}
+        self.reclaim_warnings: list[str] = []
+        self._revoked_rids: set[str] = set()
         self.build = "degraded"
         try:
             config = read(self.root / "runtimes.json")
@@ -216,7 +219,7 @@ class Manager:
                 raise
             raw_pins = {}
             wheel_sha = ""
-            self.manifest_errors["runtimes.json"] = "内置运行时索引损坏，已禁用加速包并恢复内置 CPU，请修复安装"
+            self.manifest_errors["runtimes.json"] = "内置运行时索引缺失或损坏，已禁用加速包并恢复内置 CPU，请修复安装"
 
         for rid, pin in raw_pins.items():
             try:
@@ -300,6 +303,9 @@ class Manager:
                 )
                 if isinstance(s.get("failed_epoch"), str):
                     normalized["failed_epoch"] = s["failed_epoch"]
+                revoked = s.get("revoked_probes")
+                if isinstance(revoked, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in revoked.items()):
+                    normalized["revoked_probes"] = dict(revoked)
                 if pending is not None:
                     normalized["transaction"] = s["transaction"]
                     normalized["next_card"] = next_card
@@ -310,13 +316,50 @@ class Manager:
             pass
         return dict(default, error="选择文件损坏，已恢复内置 CPU", _corrupt=True)
 
-    def invalidate_probe(self, rid: str) -> None:
-        if not rid or rid == "cpu":
-            return
+    def _revoke_probe_in_state(self, rid: str) -> str | None:
+        self._revoked_rids.add(rid)
+        if self.build == "degraded":
+            return None
+        epoch = secrets.token_hex(8)
         try:
-            win_io(self.folder / (rid + ".probe")).unlink(missing_ok=True)
+            s = self.state()
+            clean = {k: v for k, v in s.items() if k != "_corrupt"}
+            revoked = dict(clean.get("revoked_probes") or {})
+            revoked[rid] = epoch
+            clean["revoked_probes"] = revoked
+            save(self.file, clean)
+            return epoch
+        except (OSError, ValueError, TypeError, Rejected):
+            return None
+
+    def invalidate_probe(self, rid: str, *, strict: bool = False) -> bool:
+        if not rid or rid == "cpu":
+            return True
+        path = self.folder / (rid + ".probe")
+        io_path = win_io(path)
+        if not io_path.exists():
+            return True
+        try:
+            try:
+                os.chmod(io_path, stat.S_IWRITE)
+            except OSError:
+                pass
+            io_path.unlink(missing_ok=True)
+            if not io_path.exists():
+                return True
         except OSError:
             pass
+        try:
+            save(path, dict(status="invalidated", sha256="", card=-1, probe={}))
+            check_rec = read(path)
+            if isinstance(check_rec, dict) and check_rec.get("status") == "invalidated":
+                return True
+        except (OSError, ValueError, TypeError, Rejected):
+            pass
+        self._revoke_probe_in_state(rid)
+        if strict:
+            raise Rejected("无法清除旧预检记录（文件可能被占用或无写入权限），已拒绝继续预检与启用")
+        return False
 
     def folder_for(self, rid):
         require(rid in self.packs, "未知运行时")
@@ -344,15 +387,25 @@ class Manager:
             summary = self._manifest_error_summary()
             if summary:
                 reason = f"{reason}（{summary}）"
+            persisted = False
+            ephemeral_cpu = False
             if not readonly and self.build != "degraded":
-                save(self.file, self._clean_cpu_state(error=reason))
+                try:
+                    save(self.file, self._clean_cpu_state(error=reason))
+                    persisted = True
+                except OSError as exc:
+                    ephemeral_cpu = True
+                    reason = f"{reason}（状态文件写入失败：{exc}，已以隔离内置 CPU 启动）"
             return dict(ok=True, runtime_id="cpu", python=str(self.root / ENTRY), runtime_root=str(self.root),
                         install_mode="installed", instance=self.instance, version=__version__, reason=reason,
                         inference_verified=False, overlay_skipped=self.overlay, card=0, vendor="cpu",
-                        manifest_errors=dict(self.manifest_errors))
+                        forced=True, persisted=persisted, ephemeral_cpu=ephemeral_cpu,
+                        manifest_errors=dict(self.manifest_errors),
+                        reclaim_warnings=list(self.reclaim_warnings))
         s = self.state()
         rid = s["current"]
         reason = s.get("error") or "已提交的选择"
+        ephemeral_cpu = False
         if s["pending"] and not readonly:
             if session and s.get("transaction") == sha(session.encode()):
                 rid, reason = s["pending"], "等待新进程确认"
@@ -364,9 +417,15 @@ class Manager:
             rid, reason, exe = "cpu", "完整性检查失败，已恢复 CPU", self.root / ENTRY
         if rid == "cpu" and not readonly and self.build != "degraded":
             if (s["pending"] or s["current"] != "cpu") and reason != "等待新进程确认":
-                self.fail(s["pending"] or s["current"], reason)
+                if not self.fail(s["pending"] or s["current"], reason):
+                    ephemeral_cpu = True
+                    reason = f"{reason}（状态文件写入失败，已以隔离内置 CPU 启动）"
             elif s.get("_corrupt"):
-                save(self.file, self._clean_cpu_state(error=reason))
+                try:
+                    save(self.file, self._clean_cpu_state(error=reason))
+                except OSError:
+                    ephemeral_cpu = True
+                    reason = f"{reason}（状态文件写入失败，已以隔离内置 CPU 启动）"
         if self.manifest_errors and reason == "已提交的选择":
             reason = self._manifest_error_summary()
         card = s.get("next_card", 0) if reason == "等待新进程确认" else s["card"]
@@ -375,15 +434,21 @@ class Manager:
                     install_mode="installed", instance=self.instance, version=__version__, reason=reason,
                     inference_verified=False, overlay_skipped=self.overlay, card=card,
                     vendor="cpu" if rid == "cpu" else self.packs[rid]["vendor"],
-                    manifest_errors=dict(self.manifest_errors))
+                    ephemeral_cpu=ephemeral_cpu, manifest_errors=dict(self.manifest_errors),
+                    reclaim_warnings=list(self.reclaim_warnings))
 
-    def fail(self, rid, reason):
+    def fail(self, rid, reason) -> bool:
         failed_epoch = None
         if rid and rid != "cpu":
             failed_epoch = secrets.token_hex(8)
-            self.invalidate_probe(rid)
+            self.invalidate_probe(rid, strict=False)
         if self.build != "degraded":
-            save(self.file, self._clean_cpu_state(failed=rid, failed_epoch=failed_epoch, error=reason))
+            try:
+                save(self.file, self._clean_cpu_state(failed=rid, failed_epoch=failed_epoch, error=reason))
+                return True
+            except OSError:
+                return False
+        return True
 
     def activate(self, rid, card, session):
         require(session and type(card) is int and 0 <= card < 64, "无效会话或设备")
@@ -395,6 +460,9 @@ class Manager:
         save(self.file, dict(clean, pending=rid, transaction=sha(session.encode()), next_card=card))
 
     def commit(self, selection, session):
+        # Forced or ephemeral CPU rescues must never commit a stale pending transaction.
+        if selection.get("forced") or selection.get("ephemeral_cpu"):
+            return
         s = self.state()
         if s["pending"]:
             require(s["pending"] == selection["runtime_id"] and s["transaction"] == sha(session.encode()),
@@ -403,6 +471,8 @@ class Manager:
                                  pending=None, failed=None, card=selection["card"]))
 
     def _valid_probe_record(self, rid: str, record) -> tuple[int, dict] | tuple[None, None]:
+        if rid in self._revoked_rids or rid not in self.packs:
+            return None, None
         if not isinstance(record, dict) or record.get("status", "ok") != "ok":
             return None, None
         if record.get("sha256") != self.packs[rid]["sha256"]:
@@ -411,8 +481,17 @@ class Manager:
         probe = record.get("probe")
         if type(card) is not int or not (0 <= card < 64) or not isinstance(probe, dict):
             return None, None
+        device = probe.get("device")
+        if (not isinstance(device, str) or not device.strip()
+                or probe.get("vendor") != self.packs[rid]["vendor"]
+                or probe.get("matrix") != 3680
+                or probe.get("nms") is not True):
+            return None, None
         s = self.state()
         if s.get("failed") == rid and record.get("cleared_failed") != s.get("failed_epoch"):
+            return None, None
+        revoked_epoch = (s.get("revoked_probes") or {}).get(rid)
+        if revoked_epoch and record.get("probe_epoch") != revoked_epoch:
             return None, None
         return card, probe
 
@@ -441,13 +520,17 @@ class Manager:
     def test(self, rid, card, check, *, timeout: float = 120.0):
         require(rid in self.packs and type(card) is int and 0 <= card < 64, "未知运行时或无效设备")
         m = self.packs[rid]
-        # Persist invalidation before running the new probe so failed/cancelled re-probes
-        # can never leave a stale .probe valid for activate().
-        self.invalidate_probe(rid)
+        # Persist invalidation before running the new probe; fail closed if old record cannot be cleared.
+        self.invalidate_probe(rid, strict=True)
         result = preflight(self.verify(rid, check), m["vendor"], card, check,
                            timeout=timeout, home=self.home, root=self.root)
         require(all(result[k] == m[k] for k in ("python", "torch", "torchvision", "transformers", "separator")),
                 "依赖版本不匹配")
+        require(isinstance(result.get("device"), str) and bool(result["device"].strip())
+                and result.get("vendor") == m["vendor"]
+                and result.get("matrix") == 3680
+                and result.get("nms") is True,
+                "预检结果字段不完整")
         if m["vendor"] == "rocm" and result.get("arch"):
             arch = result["arch"].lower()
             allowed = [str(a).lower() for a in m["architectures"]]
@@ -458,7 +541,11 @@ class Manager:
         record = dict(card=card, sha256=m["sha256"], probe=result, status="ok")
         if s.get("failed") == rid and isinstance(s.get("failed_epoch"), str):
             record["cleared_failed"] = s["failed_epoch"]
+        revoked_epoch = (s.get("revoked_probes") or {}).get(rid)
+        if revoked_epoch:
+            record["probe_epoch"] = revoked_epoch
         save(self.folder / (rid + ".probe"), record)
+        self._revoked_rids.discard(rid)
         return result
 
     def clear(self, rid):
@@ -481,7 +568,11 @@ class Manager:
         found: list[str] = []
         if not win_io(self.folder).exists():
             return found
-        for entry in sorted(win_io(self.folder).iterdir(), key=lambda p: p.name):
+        try:
+            entries = sorted(win_io(self.folder).iterdir(), key=lambda p: p.name)
+        except OSError:
+            return found
+        for entry in entries:
             name = entry.name
             if name in self.packs or not _PACK_DIR.fullmatch(name):
                 continue
@@ -491,7 +582,7 @@ class Manager:
             try:
                 self._owned_dir(entry, marker)
                 found.append(name)
-            except (OSError, Rejected):
+            except (OSError, ValueError, TypeError, Rejected):
                 continue
         return found
 
@@ -500,7 +591,12 @@ class Manager:
         reclaimed: list[str] = []
         if not win_io(self.folder).exists():
             return reclaimed
-        for entry in list(win_io(self.folder).iterdir()):
+        try:
+            entries = list(win_io(self.folder).iterdir())
+        except OSError as exc:
+            self.reclaim_warnings.append(f"无法遍历临时目录：{exc}")
+            return reclaimed
+        for entry in entries:
             name = entry.name
             if not _STALE_DIR.fullmatch(name):
                 continue
@@ -514,7 +610,8 @@ class Manager:
                 safe_rmtree(entry, expected_owner=owner)
                 win_io(marker).unlink(missing_ok=True)
                 reclaimed.append(name)
-            except (OSError, Rejected):
+            except (OSError, ValueError, TypeError, Rejected) as exc:
+                self.reclaim_warnings.append(f"跳过归属不明目录 {name}：{exc}")
                 continue
         return reclaimed
 
@@ -633,7 +730,8 @@ class Manager:
 
 
 def broker(manager, force):
-    manager.reclaim_stale()
+    if not force:
+        manager.reclaim_stale()
     session = secrets.token_hex(32)
     while True:
         item = manager.start(session, force)
@@ -671,7 +769,8 @@ def main(args):
         if args[0] == "broker":
             broker(manager, force)
             return 0
-        manager.reclaim_stale()
+        if not force:
+            manager.reclaim_stale()
         s = manager.start(force=force)
         env = environment("" if s["vendor"] == "cpu" else f'{s["vendor"]}:{s["card"]}',
                           home=manager.home, root=root)

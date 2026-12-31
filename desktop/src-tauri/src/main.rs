@@ -51,6 +51,20 @@ struct VersionFile {
     version: String,
     #[serde(default)]
     install_mode: String,
+    #[serde(default)]
+    runtime_mode: String,
+}
+
+fn is_plan_a_marker(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else { return false };
+    let Ok(parsed) = serde_json::from_str::<VersionFile>(&raw) else { return false };
+    parsed.runtime_mode.trim().eq_ignore_ascii_case("managed")
+}
+
+fn is_plan_a_install(root: &Path) -> bool {
+    root.join("runtimes.json").is_file()
+        || is_plan_a_marker(&root.join("install-mode.json"))
+        || is_plan_a_marker(&root.join("version.json"))
 }
 
 const INIT_EXTERNAL_LINKS_JS: &str = r#"
@@ -822,7 +836,7 @@ fn spawn_python(
                 cmd.env("KARA_ALIGN_MODELS", safe_home.join("models"));
             }
         }
-        if selection.is_some() { cmd.env_remove("PYTHONPATH"); }
+        if selection.is_some() || env::args().any(|a| a == "--force-cpu") { cmd.env_remove("PYTHONPATH"); }
         else if let Some(overlay_site) = active_overlay_site_packages(&safe_home, &rt.root) {
             cmd.env("PYTHONPATH", overlay_site);
         } else {
@@ -1024,21 +1038,42 @@ fn stop_backend(state: &BackendState) {
     }
 }
 
-fn kill_process_tree(pid: u32) {
+fn kill_process_tree(pid: u32) -> bool {
     #[cfg(unix)]
     unsafe {
-        let _ = libc::killpg(pid as i32, libc::SIGTERM);
+        let rc = libc::killpg(pid as i32, libc::SIGTERM);
+        return rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
+        let Ok(mut child) = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        else {
+            eprintln!("[MiliKara-Supervisor] warning=taskkill_spawn_failed pid={pid}");
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("[MiliKara-Supervisor] warning=taskkill_timeout pid={pid}");
+                return false;
+            }
+            thread::sleep(rem.min(Duration::from_millis(50)));
+        }
     }
 }
 
