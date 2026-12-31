@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-1BA8D8.svg"></a>
-  <a href="https://github.com/BilyHurington/MiliKara/releases"><img alt="Release" src="https://img.shields.io/github/v/release/BilyHurington/MiliKara?include_prereleases&color=1BA8D8&label=Release"></a>
+  <a href="https://github.com/Altrion114514/MiliKara/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Altrion114514/MiliKara?include_prereleases&amp;sort=date&amp;color=1BA8D8&amp;label=Release"></a>
   <img alt="Platform: Windows" src="https://img.shields.io/badge/Platform-Windows-1BA8D8.svg">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/Platform-macOS-1BA8D8.svg">
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-1BA8D8.svg">
@@ -55,7 +55,51 @@
 
 ## 安装
 
-**桌面安装版**　若所选版本提供安装包，Windows 请将同一版本、同一显卡类型的 `.exe` 和全部配套 `.bin` 分卷放在同一目录，校验后运行 `.exe`。苹果芯片 Mac 打开 `.dmg`，把 MiliKara 拖到「应用程序」。系统要求及分卷合并方法以该版本的发布说明为准。
+### [R12 桌面预发布版](https://github.com/Altrion114514/MiliKara/releases/tag/preview-r12)
+
+**按系统和显卡选择一行，下载该行的全部文件。** 安装包自带 Python、FFmpeg、默认人声分离和歌词对齐模型，第一次制作也能离线运行。R12 没有单独的 Windows CPU 版或 `.7z` 便携包。
+
+| 平台 | 下载文件 | 体积 |
+| --- | --- | ---: |
+| Windows x64 · AMD ROCm | [EXE](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-rocm-setup.exe) · [BIN 1](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-rocm-setup-1.bin) · [BIN 2](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-rocm-setup-2.bin) · [BIN 3](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-rocm-setup-3.bin) · [校验清单](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-rocm-setup.sha256.txt) | 5.48 GiB |
+| Windows x64 · NVIDIA CUDA | [EXE](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-cuda-setup.exe) · [BIN 1](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-cuda-setup-1.bin) · [BIN 2](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-cuda-setup-2.bin) · [BIN 3](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-cuda-setup-3.bin) · [校验清单](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-windows-x64-cuda-setup.sha256.txt) | 3.90 GiB |
+| Apple Silicon · macOS 27.2+ · DMG | [dmg.001](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg.001) · [dmg.002](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg.002) · [校验清单](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.sha256.txt) | 2.29 GiB |
+| Apple Silicon · macOS 27.2+ · ZIP | [zip.001](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip.001) · [zip.002](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip.002) · [校验清单](https://github.com/Altrion114514/MiliKara/releases/download/preview-r12/MiliKara-v1.3.0-r12-a6a6975-macos-arm64.sha256.txt) | 2.30 GiB |
+
+**Windows x64**　AMD 显卡选 ROCm，NVIDIA 显卡选 CUDA。把同一行的安装程序、三个 `.bin` 分卷和校验清单原名放在同一个空文件夹里，**无需合并分卷**。在该目录打开 PowerShell，运行下面的命令，将四个文件的 SHA-256 与清单逐项比对。全部一致后，双击 `…-setup.exe` 安装，从开始菜单打开 MiliKara。缺少 WebView2 时，安装程序会尝试联网补装。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -Path .\*.exe,.\*.bin | Format-List Path,Hash
+```
+
+**macOS 27.2 或更新版本（Apple 芯片）**　桌面版选 **DMG**，保留脚本启动方式可选 **ZIP**。把所选格式的 `.001`、`.002` 和校验清单放在同一空目录，在该目录打开终端，执行下方对应命令。两卷和合并后的文件都显示 `OK` 后，打开 DMG 并将 `MiliKara.app` 拖入「应用程序」，或解压 ZIP 后打开 `MiliKara.command`。
+
+<details>
+<summary>合并与校验 DMG</summary>
+
+```zsh
+cat MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg.001 MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg.002 > MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg
+grep -F '  MiliKara-v1.3.0-r12-a6a6975-macos-arm64.dmg' MiliKara-v1.3.0-r12-a6a6975-macos-arm64.sha256.txt | grep -v '^#' | shasum -a 256 -c -
+```
+
+</details>
+
+<details>
+<summary>合并与校验 ZIP</summary>
+
+```zsh
+cat MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip.001 MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip.002 > MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip
+grep -F '  MiliKara-v1.3.0-r12-a6a6975-macos-arm64.zip' MiliKara-v1.3.0-r12-a6a6975-macos-arm64.sha256.txt | grep -v '^#' | shasum -a 256 -c -
+```
+
+</details>
+
+> Windows 安装包未使用商业代码签名，Mac 应用采用 ad-hoc 签名。首次打开时系统可能提示安全警告，请先核对下载来源和校验值，参阅随包说明。
+
+<details>
+<summary>旧版便携包的安装与更新（不适用于 R12）</summary>
+
+以下说明仅适用于提供这些文件的历史版本。请以对应版本的发布说明为准。
 
 **Windows 离线版**：在 Releases 里下载 `MiliKara-…-windows-x64-cpu.7z`（CPU 版）、`…-cuda.7z`（NVIDIA 显卡版，需要 570 或更新的驱动）或 `…-rocm.7z`（AMD 显卡版，v1.2.0 起：Radeon RX 6800 / 6900、RX 7000 / 9000 系列，以及 Ryzen 的 780M / 760M、Ryzen AI 300 系列和 Ryzen AI Max 核显，请把显卡驱动更新到最新）。超过 2 GB 时分成 `.7z.001`、`.7z.002`… 几个分卷，需要全部下载。用 7-Zip 解压，双击 `MiliKara.bat`。自带 Python、依赖、ffmpeg 和两个默认模型，不需要联网。
 
@@ -63,12 +107,14 @@
 
 **更新离线版**：关闭 MiliKara 后双击文件夹里的 `更新.bat`（macOS：`更新.command`），只下载有变化的部分（程序约 1 MB；从 v1.0 更新时还会补上约 32 MB 的字体），模型、依赖和项目都不用重新下载，出问题可以退回上一版。v1.1.0 之前的旧版（KiraKara）没有这个文件：在 Releases 里下载 `MiliKara-updater-windows.bat`（macOS：`MiliKara-updater-macos.zip`，解压）放进原来的文件夹，双击即可。访问 GitHub 慢时，也可以把程序更新包 `MiliKara-版本-app.zip` 放进文件夹，更新程序会直接用它。
 
-离线版都由 GitHub Actions 构建（`.github/workflows/windows-package.yml`、`macos-package.yml`；打包脚本在 `packaging/`）。
+</details>
 
-**从源码安装**：需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。`ffmpeg` 找不到时会自动下载一份静态构建（含 libass）到 `~/.kara_align/bin`，也可以用 `KARA_ALIGN_FFMPEG` 指定或自行安装（macOS：`brew install ffmpeg-full`）。目前主要在 macOS（Apple 芯片）上使用和测试；Linux / Windows 上可以用 CPU、NVIDIA 显卡或 AMD 显卡（见下）运行。
+### 从源码安装
+
+需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。`ffmpeg` 找不到时会自动下载一份静态构建（含 libass）到 `~/.kara_align/bin`，也可以用 `KARA_ALIGN_FFMPEG` 指定或自行安装（macOS：`brew install ffmpeg-full`）。目前主要在 macOS（Apple 芯片）上使用和测试；Linux / Windows 上可以用 CPU、NVIDIA 显卡或 AMD 显卡（见下）运行。
 
 ```bash
-git clone <仓库地址> MiliKara && cd MiliKara
+git clone https://github.com/Altrion114514/MiliKara.git MiliKara && cd MiliKara
 uv venv --python 3.12 .venv
 uv pip install -e ".[ml,separation]"    # 对齐模型（torch + transformers）和人声分离
 ```
@@ -87,8 +133,10 @@ uv pip install "torch[device-gfx1100]" --index-url https://stable.repo.amd.com/r
 
 ## 使用
 
+桌面版直接打开 MiliKara。若从源码安装，在项目目录运行以下命令，再访问 `http://127.0.0.1:8765`。
+
 ```bash
-.venv/bin/milikara serve        # 然后打开 http://127.0.0.1:8765
+uv run --no-sync milikara serve
 ```
 
 默认打开**极简模式**：
